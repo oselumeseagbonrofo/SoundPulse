@@ -209,6 +209,8 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "setContextAware" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        soundService?.setContextAware(enabled)
                         result.success(null)
                     }
 

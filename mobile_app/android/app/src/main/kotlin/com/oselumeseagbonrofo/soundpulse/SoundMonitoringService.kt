@@ -53,6 +53,8 @@ class SoundMonitoringService : Service() {
 
     private var activeMode: String = "general"
     private var backbone: String = "yamnet"
+    private var contextAware: Boolean = true
+    private val mediumConfidenceFloor: Float = 0.60f
 
     // Callback for MainActivity when bound
     interface Listener {
@@ -67,6 +69,9 @@ class SoundMonitoringService : Service() {
     private val lastAlertTimestamps = HashMap<String, Long>()
     private var activeNotifiedSound: String? = null
     private val predictionWindow = mutableListOf<String>()
+    private val windowResults = mutableListOf<Pair<InferenceResult, FloatArray>>()
+    private val backgroundWindowSize = 3
+    private val backgroundOnsetThreshold = 0.60f
 
     data class TemporalEventEntry(val slug: String, val timestamp: Long, val confidence: Float)
 
@@ -89,11 +94,21 @@ class SoundMonitoringService : Service() {
     // Methods called by MainActivity to control the engine directly
     fun updateMode(modeStr: String) {
         activeMode = modeStr
-        val runtimeMode = parseMode(modeStr)
+        val runtimeMode = if (contextAware) parseMode(modeStr) else Mode.GENERAL
         runtimeEngine?.updateMode(runtimeMode)
         
         // Update persistent notification to show active mode
         updateForegroundNotification()
+    }
+
+    fun setContextAware(enabled: Boolean) {
+        contextAware = enabled
+        getSharedPreferences("soundpulse", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("context_aware", enabled)
+            .apply()
+        val runtimeMode = if (contextAware) parseMode(activeMode) else Mode.GENERAL
+        runtimeEngine?.updateMode(runtimeMode)
     }
     
     fun getRuntimeEngine(): RuntimeEngine? = runtimeEngine
@@ -117,6 +132,8 @@ class SoundMonitoringService : Service() {
 
         val startedFromBoot = intent?.getBooleanExtra("started_from_boot", false) ?: false
         val prefs = getSharedPreferences("soundpulse", Context.MODE_PRIVATE)
+        contextAware = prefs.getBoolean("context_aware", true)
+        syncSettingsFromDisk()
 
         if (startedFromBoot) {
             // Load arguments from SharedPreferences
@@ -285,7 +302,8 @@ class SoundMonitoringService : Service() {
                 return
             }
 
-            runtimeEngine?.start(parseMode(activeMode))
+            val runtimeMode = if (contextAware) parseMode(activeMode) else Mode.GENERAL
+            runtimeEngine?.start(runtimeMode)
             captureRunning = true
             audioRecord = recorder
             val worker = Thread({ captureLoop(recorder) }, "soundpulse-runtime-feed-service").apply {
@@ -366,8 +384,10 @@ class SoundMonitoringService : Service() {
     private fun evaluateBackgroundResult(result: InferenceResult, frameSamples: FloatArray) {
         val label = if (result.flags.isBackground || result.flags.isUnknown) "background" else result.label
         predictionWindow.add(label)
-        if (predictionWindow.size > 1) {
+        windowResults.add(result to frameSamples)
+        if (predictionWindow.size > backgroundWindowSize) {
             predictionWindow.removeAt(0)
+            windowResults.removeAt(0)
         }
 
         val frequencies = HashMap<String, Int>()
@@ -375,40 +395,57 @@ class SoundMonitoringService : Service() {
             frequencies[l] = (frequencies[l] ?: 0) + 1
         }
 
-        val active = activeNotifiedSound
-        if (active == null) {
-            var candidateLabel: String? = null
-            var maxCount = 0
-            for ((key, count) in frequencies) {
-                if (key != "background" && count > maxCount) {
-                    maxCount = count
-                    candidateLabel = key
-                }
-            }
-
-            if (candidateLabel != null) {
-                // Check settings overrides from JSON
-                val overrides = readClassOverride(candidateLabel)
-                val enabled = overrides?.optBoolean("enabled", true) ?: true
-                if (!enabled) return
-
-                activeNotifiedSound = candidateLabel
-
-                // Decide alerts
-                val decision = decideAlert(candidateLabel, result, overrides)
-                if (!decision.suppressed) {
-                    triggerBackgroundAlert(candidateLabel, decision)
-                }
-
-                val eventId = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}"
-                val wavPath = persistAudioClip(eventId, frameSamples)
-                logBackgroundEvent(eventId, candidateLabel, decision, wavPath)
-            }
-        } else {
-            val count = frequencies[active] ?: 0
-            if (count == 0) {
+        if (activeNotifiedSound != null) {
+            val activeCount = frequencies[activeNotifiedSound!!] ?: 0
+            if (activeCount == 0) {
                 activeNotifiedSound = null
             }
+        }
+
+        var candidateLabel: String? = null
+        var maxCount = 0
+        for ((key, count) in frequencies) {
+            if (key != "background" && key != activeNotifiedSound && count > maxCount) {
+                maxCount = count
+                candidateLabel = key
+            }
+        }
+
+        if (candidateLabel != null && candidateLabel != activeNotifiedSound) {
+            val ratio = maxCount.toFloat() / predictionWindow.size.toFloat()
+            if (maxCount < 2 || ratio < backgroundOnsetThreshold) return
+
+            // Check settings overrides from JSON
+            val overrides = readClassOverride(candidateLabel)
+            val enabled = overrides?.optBoolean("enabled", true) ?: true
+            if (!enabled) return
+
+            activeNotifiedSound = candidateLabel
+
+            // Pick the peak-confidence result for candidateLabel within the active sliding window
+            var peakResult = result
+            var peakSamples = frameSamples
+            var peakConfidence = -1f
+            for (i in predictionWindow.indices) {
+                if (predictionWindow[i] == candidateLabel) {
+                    val (res, samples) = windowResults[i]
+                    if (res.confidence > peakConfidence) {
+                        peakConfidence = res.confidence
+                        peakResult = res
+                        peakSamples = samples
+                    }
+                }
+            }
+
+            // Decide alerts
+            val decision = decideAlert(candidateLabel, peakResult, overrides)
+            if (!decision.suppressed) {
+                triggerBackgroundAlert(candidateLabel, decision)
+            }
+
+            val eventId = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}"
+            val wavPath = persistAudioClip(eventId, peakSamples)
+            logBackgroundEvent(eventId, candidateLabel, decision, wavPath)
         }
     }
 
@@ -446,12 +483,30 @@ class SoundMonitoringService : Service() {
     // Decides alerts based on activeMode and class config overrides
     private fun decideAlert(slug: String, result: InferenceResult, overrides: JSONObject?): AlertDecision {
         val now = System.currentTimeMillis()
+        syncSettingsFromDisk()
 
         // Defaults
         var priority = getDefaultPriority(slug)
         var modality = getDefaultModality(slug)
         var customVibration = overrides?.optString("custom_vibration", "single") ?: "single"
         var customFlash = overrides?.optString("custom_flash", "single") ?: "single"
+
+        val isBg = slug == "background" || result.flags.isBackground
+        val isUnk = slug == "unknown" || result.flags.isUnknown
+
+        if (!contextAware) {
+            val suppressed = isBg || isUnk
+            val bypassModality = if (isBg) "none" else if (isUnk) "silent_log" else modality
+            val reason = if (isBg) "Suppressed ambient background hum." else if (isUnk) "Suppressed unknown sound." else ""
+            return AlertDecision(slug, priority, bypassModality, result.confidence, suppressed, reason, false, customVibration, customFlash)
+        }
+
+        if (isBg) {
+            return AlertDecision("background", "background", "none", result.confidence, true, "Suppressed ambient background hum.", false, customVibration, customFlash)
+        }
+        if (isUnk) {
+            return AlertDecision("unknown", "low", "silent_log", result.confidence, true, "Suppressed unknown sound per active mode policy.", false, customVibration, customFlash)
+        }
 
         // Overrides
         if (overrides != null) {
@@ -494,46 +549,57 @@ class SoundMonitoringService : Service() {
             }
         }
 
-        recentEventsBuffer.add(TemporalEventEntry(slug, now, finalConfidence))
-
-        // Gating Rules
+        // Active Context Mode Policy Rules & Confidence Gating
         var suppressed = false
         var suppressionReason = ""
+        var confidenceSuppressed = false
+        var isAllowed = true
 
+        val allowKey = "allow_in_${activeMode}_mode"
         val hasModeOverride = overrides?.optJSONObject("modes")?.has(activeMode) ?: false
-        if (!hasModeOverride) {
+
+        if (overrides != null && overrides.has(allowKey)) {
+            isAllowed = overrides.optBoolean(allowKey, true)
+        } else if (hasModeOverride) {
+            val overrideMod = overrides?.optJSONObject("modes")?.optString(activeMode, "") ?: ""
+            isAllowed = overrideMod != "none" && overrideMod != "silent_log"
+        } else {
+            isAllowed = when (activeMode) {
+                "sleep" -> priority == "critical" || priority == "important"
+                "focus" -> priority == "critical"
+                "cooking" -> slug == "fire_alarm" || slug == "clock_alarm" ||
+                        slug == "door_knock" || slug == "doorbell" || slug == "water_running" || slug == "speech"
+                "bathroom" -> slug != "water_running"
+                else -> true
+            }
+        }
+
+        if (isAllowed && slug == "speech" && (activeMode == "sleep" || activeMode == "bathroom") && finalConfidence < mediumConfidenceFloor) {
+            isAllowed = false
+            confidenceSuppressed = true
+        }
+
+        if (!isAllowed) {
+            suppressed = true
+            modality = "silent_log"
+            suppressionReason = if (confidenceSuppressed) {
+                String.format(java.util.Locale.US, "Suppressed low-confidence speech (%.2f < %.2f).", finalConfidence, mediumConfidenceFloor)
+            } else {
+                "Suppressed sound class '$slug' in $activeMode mode per preferences."
+            }
+        } else if (!hasModeOverride) {
             if (activeMode == "sleep") {
-                if (priority == "useful" || priority == "low" || priority == "background") {
-                    suppressed = true
-                    modality = "silent_log"
-                    suppressionReason = "Suppressed low-value $priority sound in Sleep Mode."
-                } else if (priority == "important") {
+                if (priority == "important") {
                     modality = "vibration_flash_text"
                 } else if (priority == "critical") {
                     modality = "critical_full_screen"
                 }
             } else if (activeMode == "focus") {
-                if (priority != "critical") {
-                    suppressed = true
-                    modality = "silent_log"
-                    suppressionReason = "Suppressed non-critical sound in Focus Mode."
-                } else {
+                if (priority == "critical") {
                     modality = "critical_full_screen"
                 }
-            } else if (activeMode == "cooking") {
-                val isCookingRelevant = slug == "fire_alarm" || slug == "clock_alarm" ||
-                        slug == "door_knock" || slug == "doorbell" || slug == "water_running" || slug == "speech"
-                if (!isCookingRelevant) {
-                    suppressed = true
-                    modality = "silent_log"
-                    suppressionReason = "Suppressed non-cooking sound in Cooking Mode."
-                }
             } else if (activeMode == "bathroom") {
-                if (slug == "water_running") {
-                    suppressed = true
-                    modality = "silent_log"
-                    suppressionReason = "Suppressed running water in Bathroom Mode."
-                } else if (priority == "important") {
+                if (priority == "important") {
                     modality = "vibration_flash_text"
                 }
             }
@@ -560,9 +626,27 @@ class SoundMonitoringService : Service() {
 
         if (!suppressed && modality != "none" && modality != "silent_log") {
             lastAlertTimestamps[slug] = now
+            recentEventsBuffer.add(TemporalEventEntry(slug, now, finalConfidence))
         }
 
         return AlertDecision(slug, priority, modality, finalConfidence, suppressed, suppressionReason, chainBoostApplied, customVibration, customFlash)
+    }
+
+    private fun syncSettingsFromDisk() {
+        try {
+            val file = File(flutterDocumentsDir(), "app_settings_sync.json")
+            if (file.exists()) {
+                val json = JSONObject(file.readText())
+                if (json.has("context_aware")) {
+                    contextAware = json.optBoolean("context_aware", true)
+                }
+                val diskMode = json.optString("active_mode", "")
+                if (diskMode.isNotEmpty()) {
+                    activeMode = diskMode
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private class AlertDecision(
@@ -803,7 +887,7 @@ class SoundMonitoringService : Service() {
                 put("predicted_label", slug)
                 put("confidence_tier", when {
                     decision.confidence >= 0.8f -> "high"
-                    decision.confidence >= 0.5f -> "medium"
+                    decision.confidence >= mediumConfidenceFloor -> "medium"
                     else -> "low"
                 })
                 put("confidence", decision.confidence.toDouble())

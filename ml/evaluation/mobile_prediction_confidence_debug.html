@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoundPulse Mobile App — Wrong Predictions &amp; Low Confidence Root Cause &amp; Fix</title>
+  <style>
+    :root { --bg:#0f172a; --panel:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:32px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif; background:var(--bg); color:var(--text); line-height:1.6; }
+    .container { max-width:1180px; margin:0 auto; }
+    h1 { font-size:1.85rem; border-bottom:1px solid var(--border); padding-bottom:12px; margin-top:0; }
+    h2 { font-size:1.3rem; color:var(--accent); margin-top:28px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:20px; margin:16px 0; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+    .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:0.75rem; font-weight:700; margin-left:6px; }
+    .badge-red { background:rgba(239,68,68,.2); color:#fca5a5; border:1px solid var(--red); }
+    .badge-green { background:rgba(34,197,94,.2); color:#86efac; border:1px solid var(--green); }
+    table { width:100%; border-collapse:collapse; font-size:0.9rem; }
+    th, td { border:1px solid var(--border); padding:10px 12px; text-align:left; }
+    th { background:#0f172a; color:var(--accent); }
+    pre { background:#090d16; border:1px solid var(--border); border-radius:8px; padding:14px; overflow-x:auto; font-size:0.84rem; }
+    code { font-family:"JetBrains Mono",Consolas,monospace; font-size:0.85rem; }
+    .viz { width:100%; border-radius:10px; border:1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>SoundPulse Mobile App — Wrong Predictions &amp; Low Confidence Debug Report</h1>
+    <div class="card">
+      <img class="viz" src="mobile_prediction_confidence_debug.png" alt="SoundPulse Mobile Prediction &amp; Confidence Debug Audit" />
+    </div>
+    <h2>1. Reproduced Before vs. After Results</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>Audio Test Case</th><th>Expected</th><th>Before Fix (Mobile App)</th><th>After Fix (Mobile App)</th></tr></thead>
+        <tbody><tr><td><strong>Speech (clean)</strong></td><td><code>speech</code></td><td><code>speech</code> (44%) <span class="badge badge-green">PASS</span></td><td><code>speech</code> (100%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Speech (quiet)</strong></td><td><code>speech</code></td><td><code>speech</code> (14%) <span class="badge badge-green">PASS</span></td><td><code>speech</code> (47%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Speech (noisy)</strong></td><td><code>speech</code></td><td><code>unknown</code> (0%) <span class="badge badge-red">WRONG</span></td><td><code>speech</code> (62%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Water Running</strong></td><td><code>water_running</code></td><td><code>unknown</code> (0%) <span class="badge badge-red">WRONG</span></td><td><code>water_running</code> (45%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Smoke Alarm 3.1kHz</strong></td><td><code>fire_alarm</code></td><td><code>clock_alarm</code> (33%) <span class="badge badge-red">WRONG</span></td><td><code>fire_alarm</code> (91%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Clock Alarm Beeps</strong></td><td><code>clock_alarm</code></td><td><code>clock_alarm</code> (17%) <span class="badge badge-green">PASS</span></td><td><code>clock_alarm</code> (48%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Music (Out-of-Scope)</strong></td><td><code>unknown</code></td><td><code>speech</code> (5%) <span class="badge badge-red">WRONG</span></td><td><code>unknown</code> (1%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Room Noise (-40dB)</strong></td><td><code>background</code></td><td><code>unknown</code> (0%) <span class="badge badge-red">WRONG</span></td><td><code>background</code> (20%) <span class="badge badge-green">PASS</span></td></tr><tr><td><strong>Digital Silence</strong></td><td><code>background</code></td><td><code>door_knock</code> (96%) <span class="badge badge-red">WRONG</span></td><td><code>background</code> (20%) <span class="badge badge-green">PASS</span></td></tr></tbody>
+      </table>
+    </div>
+    <h2>2. Root Causes &amp; Code Fixes</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>1. Silence-Poisoned YAMNet Prototypes <span class="badge badge-red">Wrong Predictions</span></h3>
+        <p>In YAMNet, silence frames have L2 norm <strong>68.38</strong> vs. <strong>4&ndash;12</strong> for real sounds. Because <code>yamnet_kaggle/prototype_store.json</code> averaged raw unnormalized frames, <code>door_knock</code> became <strong>98.4% pure silence</strong> (<code>d&sup2;=0.033</code>), <code>doorbell</code>/<code>door_wood_creaking</code>/<code>water_running</code> were also silence-dominated, and <code>background</code> was missing entirely.</p>
+        <p><strong>Fix:</strong> Read YAMNet&rsquo;s built-in 521-class AudioSet probability head (<code>StatefulPartitionedCall:0</code>) directly alongside embeddings in a single TFLite pass (<code>LiteRtEmbedding.kt</code> + <code>YamnetAudioSetScorer</code> in <code>RuntimeEngine.kt</code>), while preserving user-recorded personalized &amp; custom prototypes.</p>
+      </div>
+      <div class="card">
+        <h3>2. 16,000-Sample Padding &amp; Dynamic Output Shape Bug <span class="badge badge-red">Corrupted Frame</span></h3>
+        <p>Passing 16,000 samples (1.00s) to YAMNet (native 0.96s = 15,360 samples) produces <code>[2, 1024]</code> frames where Frame 1 is 46% zero-padded silence and triggers a TFLite Java <code>[1, 1024]</code> vs. <code>[2, 1024]</code> shape mismatch.</p>
+        <p><strong>Fix:</strong> Center-slice 16,000 &rarr; 15,360 samples in <code>LiteRtEmbeddingExtractor</code> so YAMNet emits exactly one unpadded <code>[1, 1024]</code> + <code>[1, 521]</code> frame (2&times; faster, zero silence padding, zero shape mismatch).</p>
+      </div>
+      <div class="card">
+        <h3>3. Linear <code>1 - d / 0.85</code> Confidence Decay <span class="badge badge-red">Low Confidence</span></h3>
+        <p>Even correct unit-sphere matches (<code>d&sup2; = 0.36..0.55</code>) got <code>35%&ndash;57%</code> confidence under <code>1 - d / 0.85</code>, and <code>monitor_page.dart</code> picked the trailing hop instead of peak window confidence across a 5-hop window.</p>
+        <p><strong>Fix:</strong> Use calibrated AudioSet probabilities for YAMNet built-ins, smooth quadratic proximity + margin scoring for TinyCNN / custom prototypes, and a 3-hop (2/3 onset) peak-confidence sliding window in both <code>monitor_page.dart</code> and <code>SoundMonitoringService.kt</code>.</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

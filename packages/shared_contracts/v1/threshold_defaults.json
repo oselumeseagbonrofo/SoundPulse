@@ -23,9 +23,7 @@
       "distance_threshold_delta": -0.08,
       "loudness_floor_delta_db": 4.0,
       "suppressed_classes": [
-        "water_running",
-        "dog_barking",
-        "door_wood_creaking"
+        "water_running"
       ]
     }
   }

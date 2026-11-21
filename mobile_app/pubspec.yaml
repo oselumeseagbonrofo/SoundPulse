@@ -28,6 +28,7 @@ flutter:
     - assets/config/class_labels.json
     - assets/config/preprocessing_config.json
     - assets/config/threshold_defaults.json
+    - assets/config/context_aware_alert_policy.json
     - assets/models/tiny_cnn/tinycnn_embedding.tflite
     - assets/models/tiny_cnn/prototype_store.json
     - assets/models/tiny_cnn/threshold_defaults.json

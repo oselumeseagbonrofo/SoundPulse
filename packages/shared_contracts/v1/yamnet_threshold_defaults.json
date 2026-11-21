@@ -1,8 +1,8 @@
 {
   "version": "1.0.0-yamnet-calibrated-fsd50k-2026-03-11",
-  "distance_threshold": 182.0886,
-  "loudness_floor_dbfs": -60.0,
-  "unknown_ratio_threshold": 0.716,
+  "distance_threshold": 0.85,
+  "loudness_floor_dbfs": -50.0,
+  "unknown_ratio_threshold": 0.92,
   "confidence_tiers": {
     "high": 0.8,
     "medium": 0.6,
@@ -25,9 +25,7 @@
       "distance_threshold_delta": -0.08,
       "loudness_floor_delta_db": 4.0,
       "suppressed_classes": [
-        "water_running",
-        "dog_barking",
-        "door_wood_creaking"
+        "water_running"
       ]
     }
   }

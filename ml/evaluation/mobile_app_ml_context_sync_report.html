@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoundPulse — Mobile App vs. ML &amp; Context Manager Sync Audit</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+    h1, h2, h3 { margin-top: 0; color: var(--text); }
+    h1 { font-size: 1.9rem; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+    h2 { font-size: 1.35rem; margin-top: 28px; color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; margin: 20px 0; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      margin-left: 6px;
+    }
+    .badge-red { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--red); }
+    .badge-green { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid var(--green); }
+    .badge-amber { background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid var(--amber); }
+    pre, code {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 0.86rem;
+    }
+    pre {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0;
+      font-size: 0.9rem;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      text-align: left;
+    }
+    th { background: #0f172a; color: var(--accent); }
+    .viz-img {
+      width: 100%;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      margin: 12px 0;
+    }
+    .bar-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 0.85rem; }
+    .bar-label { width: 150px; color: var(--muted); }
+    .bar-track { flex: 1; background: #090d16; height: 18px; border-radius: 4px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 4px; }
+    .bar-val { width: 70px; text-align: right; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>SoundPulse — Mobile App vs. ML Evaluation &amp; Context Manager Sync Audit</h1>
+    <p>
+      This interactive technical report documents the discrepancies discovered between the ML evaluation suite
+      (<code>ml/scripts/evaluate_same_cap_backbones.py</code>, <code>ml/scripts/train_eval_ced_protonet.py</code>,
+      <code>ml/scripts/evaluate_context_manager.py</code>) and the Flutter/Kotlin mobile runtime
+      (<code>mobile_app/</code> &amp; <code>packages/runtime_android/</code>), along with the code fixes and verification results.
+    </p>
+
+    <h2>1. Visual Diagnostic Plot</h2>
+    <div class="card">
+      <img class="viz-img" src="mobile_app_ml_sync_audit.png" alt="SoundPulse ML &amp; Context Manager Sync Audit Plot" />
+      <p style="color: var(--muted); font-size: 0.88rem; margin-bottom: 0;">
+        Figure 1: (A) Same-cap 10-shot backbone evaluation vs. mobile app runtime availability; (B) Unnormalized vs. L2-normalized YAMNet prototype norms causing severe Euclidean bias toward <code>speech</code>; (C) 27-clip real audio benchmark before vs. after L2-normalization sync; (D) Context Manager <code>knock_then_speech</code> (<code>+0.05</code>) boost and <code>0.60</code> speech confidence floor.
+      </p>
+    </div>
+
+    <h2>2. Backbone &amp; Prototype Normalization Discrepancy</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Evaluation Backbone vs. Mobile App Backbone <span class="badge badge-amber">Architectural Gap</span></h3>
+        <p>
+          In commit <code>2a66952</code>, the ML evaluation scripts switched to <strong>CED-Tiny</strong>
+          (<code>mispeech/ced-tiny</code>, PyTorch <code>.pt</code>/<code>.safetensors</code>) under the same-cap protocol
+          (<code>train=128</code>, <code>validation=64</code>, <code>test=64</code>), reaching
+          <strong>0.8107</strong> Macro F1 (zero-shot, 192-d) and <strong>0.8382</strong> Macro F1 (ProtoNet, 128-d).
+        </p>
+        <p>
+          However, no <code>.tflite</code> export exists for CED-Tiny. The mobile app
+          (<code>AppConfig.activeBackbone = "yamnet"</code>) runs LiteRT <code>.tflite</code> models
+          (<code>yamnet_embedding.tflite</code> and <code>tinycnn_embedding.tflite</code>).
+        </p>
+      </div>
+
+      <div class="card">
+        <h3>Unnormalized On-Device Embeddings vs. L2-Normalized ML Eval <span class="badge badge-green">Fixed</span></h3>
+        <p>
+          In <code>ml/scripts/evaluate_same_cap_backbones.py</code>, every frame embedding, pooled clip embedding, and class prototype centroid is <strong>L2-normalized</strong> (<code>||v||₂ = 1.0</code>).
+          On-device in <code>LiteRtEmbedding.kt</code>, raw unnormalized embeddings were compared against unnormalized prototypes:
+        </p>
+        <div class="bar-row">
+          <span class="bar-label">speech (raw norm)</span>
+          <div class="bar-track"><div class="bar-fill" style="width: 15.6%; background: var(--red);"></div></div>
+          <span class="bar-val">4.32</span>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label">fire_alarm (raw norm)</span>
+          <div class="bar-track"><div class="bar-fill" style="width: 34.4%; background: var(--amber);"></div></div>
+          <span class="bar-val">9.51</span>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label">door_knock (raw norm)</span>
+          <div class="bar-track"><div class="bar-fill" style="width: 100%; background: var(--accent);"></div></div>
+          <span class="bar-val">27.66</span>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label">All classes (fixed)</span>
+          <div class="bar-track"><div class="bar-fill" style="width: 3.6%; background: var(--green);"></div></div>
+          <span class="bar-val">1.00</span>
+        </div>
+      </div>
+    </div>
+
+    <h2>3. Code Changes &amp; Fixes Explained</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Component / File</th>
+          <th>Out-of-Sync Bug</th>
+          <th>Fix Implemented</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>mobile_app/lib/src/services/context_manager.dart</code><br/><code>SoundMonitoringService.kt</code></td>
+          <td>
+            1. Missing <code>0.60</code> confidence floor for <code>speech</code> in <code>sleep</code> and <code>bathroom</code> modes — making the <code>+0.05</code> <code>knock_then_speech</code> boost a no-op for alerting.<br/>
+            2. <code>_recentEventsBuffer</code> recorded every incoming event <em>before</em> mode suppression &amp; rate-limiting, so a suppressed <code>door_knock</code> in Focus mode falsely boosted subsequent <code>speech</code>.<br/>
+            3. <code>"unknown"</code> events were not marked <code>suppressed: true</code>.
+          </td>
+          <td>
+            1. Added <code>mediumConfidenceFloor = 0.60</code> gate for <code>speech</code> in <code>sleep</code>/<code>bathroom</code> after step 5 (<code>+0.05</code> boost), rescuing <code>0.55..0.59</code> speech when preceded by a knock.<br/>
+            2. Moved <code>_recentEventsBuffer.add(...)</code> to step 7 only when <code>!suppressed</code>.<br/>
+            3. Marked <code>rawSlug == "unknown" || event.isUnknown</code> as suppressed with <code>AlertModality.silentLog</code>.
+          </td>
+        </tr>
+        <tr>
+          <td><code>mobile_app/lib/src/ui/monitor_page.dart</code><br/><code>SoundMonitoringService.kt</code></td>
+          <td>
+            1. <code>_activeNotifiedSound</code> latched onto the first detected sound (e.g., <code>door_knock</code>), was not excluded from <code>frequencies.forEach</code> when picking <code>candidateLabel</code>, and used a 10-hop window (<code>_windowSize = 10</code>, requiring 6/10 hops), making rapid <code>door_knock -&gt; speech</code> chains impossible while <code>door_knock</code> occupied &ge;5 slots.<br/>
+            2. <code>case AlertModality.standardVibrationText:</code> fell through into <code>vibrationFlashText</code>, triggering camera flash even for unboosted alerts and nullifying the hardware effect of the <code>/boost</code> modality escalation.<br/>
+            3. User-recorded few-shot prototypes in <code>_applyPersonalizedPrototypes</code> averaged raw vectors without L2-normalizing the centroid.<br/>
+            4. <code>_contextAware</code> defaulted to <code>false</code>, and <code>SoundMonitoringService.startAudioCapture()</code> ignored <code>contextAware</code>.
+          </td>
+          <td>
+            1. Restored <code>_windowSize = 5</code>, released <code>_activeNotifiedSound</code> before onset evaluation, excluded <code>key != _activeNotifiedSound</code> in <code>frequencies.forEach</code>, and tracked per-label latest confidence.<br/>
+            2. Separated <code>standardVibrationText</code> (vibration only, <code>"none"</code> flash) from <code>vibrationFlashText</code> (vibration + flash).<br/>
+            3. Added <code>_l2Normalize</code> and <code>_buildNormalizedCentroid</code> for personalized prototypes.<br/>
+            4. Defaulted <code>_contextAware = true</code>, wired <code>setContextAware</code> in <code>MainActivity.kt</code>, and synced <code>SoundMonitoringService.kt</code> startup mode &amp; <code>0.60f</code> confidence tier.
+          </td>
+        </tr>
+        <tr>
+          <td><code>LiteRtEmbedding.kt</code><br/><code>RuntimeEngine.kt</code><br/><code>copy_assets.py</code></td>
+          <td>
+            1. Frame embeddings, pooled embeddings, and <code>prototype_store.json</code> were unnormalized.<br/>
+            2. <code>yamnet_threshold_defaults.json</code> mixed unnormalized <code>182.0886</code> distance threshold with L2-normalized mode deltas (<code>-0.03</code>, <code>-0.08</code>).<br/>
+            3. <code>sleep.suppressed_classes</code> suppressed <code>dog_barking</code> and <code>door_wood_creaking</code> inside <code>RuntimeEngine</code> before <code>ContextManager</code> could route them.<br/>
+            4. <code>copy_assets.py</code> overwrote <code>release_v1.0.0/models/tinycnn_embedding.tflite</code> without updating <code>export_manifest.v1.json</code> and <code>checksums.sha256.json</code>.
+          </td>
+          <td>
+            1. Enforced <code>l2NormalizeInPlace</code> in <code>LiteRtEmbeddingExtractor</code>, <code>TinyCnnEmbeddingExtractor</code>, <code>ReflectionLiteRtInterpreter</code>, and <code>RuntimeEngine</code>, and L2-normalized <code>prototype_store.json</code> in <code>copy_assets.py</code>.<br/>
+            2. Synced <code>yamnet_threshold_defaults.json</code> to <code>distance_threshold: 0.85</code>, <code>unknown_ratio_threshold: 0.92</code>.<br/>
+            3. Updated <code>sleep.suppressed_classes</code> to <code>["water_running"]</code> across all threshold contracts.<br/>
+            4. Updated <code>copy_assets.py</code> to rebuild <code>release_v1.0.0</code> so <code>validate_export_artifacts.py</code> passes.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>4. Code Diff Highlights</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>ContextManager: <code>knock_then_speech</code> Boost &amp; <code>0.60</code> Gate</h3>
+<pre><code>// Step 5: Sequence Boost (knock_then_speech +0.05 within 15s)
+if (rawSlug == "speech") {
+  bool hadRecentDoorEntry = _recentEventsBuffer.any(
+    (past) =&gt; (past.slug == "door_knock" || past.slug == "doorbell") &amp;&amp;
+              currentTime.difference(past.timestamp).inSeconds &lt;= 15
+  );
+  if (hadRecentDoorEntry) {
+    finalConfidence = (finalConfidence + 0.05).clamp(0.0, 1.0);
+    boosted = true;
+  }
+}
+
+// Step 5b: 0.60 Confidence Floor in Sleep/Bathroom
+if (isAllowed &amp;&amp;
+    rawSlug == "speech" &amp;&amp;
+    (activeMode == "sleep" || activeMode == "bathroom") &amp;&amp;
+    finalConfidence &lt; mediumConfidenceFloor) {
+  isAllowed = false;
+  suppressionReason =
+      "Suppressed low-confidence speech (${finalConfidence.toStringAsFixed(2)} &lt; 0.60)";
+}</code></pre>
+      </div>
+      <div class="card">
+        <h3>LiteRtEmbedding: Frame &amp; Clip L2-Normalization</h3>
+<pre><code>internal fun l2NormalizeInPlace(vector: FloatArray): FloatArray {
+    var normSq = 0.0
+    for (v in vector) {
+        normSq += v.toDouble() * v.toDouble()
+    }
+    if (normSq &gt; 1e-24) {
+        val invNorm = (1.0 / kotlin.math.sqrt(normSq)).toFloat()
+        for (i in vector.indices) {
+            vector[i] *= invNorm
+        }
+    }
+    return vector
+}</code></pre>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -7,24 +7,49 @@ class PrototypeScorer(
 ) {
     private val originalPrototypes: Map<String, FloatArray> = prototypes.mapValues { it.value.copyOf() }
     private val prototypes: MutableMap<String, FloatArray> = prototypes.mapValues { it.value.copyOf() }.toMutableMap()
+    private val personalizedLabels: MutableSet<String> = mutableSetOf()
 
     init {
         require(prototypes.isNotEmpty()) { "prototypes cannot be empty" }
     }
 
+    fun hasPersonalizedPrototypes(): Boolean = personalizedLabels.isNotEmpty()
+
     fun updatePrototype(label: String, embedding: FloatArray) {
         require(label.isNotBlank()) { "label cannot be blank" }
         require(embedding.isNotEmpty()) { "prototype embedding cannot be empty" }
         prototypes[label] = embedding.copyOf()
+        personalizedLabels.add(label)
     }
 
     fun resetPrototype(label: String) {
+        personalizedLabels.remove(label)
         val original = originalPrototypes[label]
         if (original != null) {
             prototypes[label] = original.copyOf()
         } else {
             prototypes.remove(label)
         }
+    }
+
+    fun scorePersonalized(embedding: FloatArray, topN: Int): List<Candidate> {
+        if (personalizedLabels.isEmpty()) {
+            return emptyList()
+        }
+        val scored = mutableListOf<Candidate>()
+        for (label in personalizedLabels) {
+            val prototype = prototypes[label] ?: continue
+            val distance = squaredL2(embedding, prototype)
+            val cosineConfidence = (1f - (distance / 2f)).coerceIn(0f, 1f)
+            scored.add(
+                Candidate(
+                    label = label,
+                    distance = distance,
+                    confidence = cosineConfidence,
+                ),
+            )
+        }
+        return scored.sortedBy { it.distance }.take(topN)
     }
 
     fun score(embedding: FloatArray, topN: Int): List<Candidate> {

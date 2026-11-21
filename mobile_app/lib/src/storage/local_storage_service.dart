@@ -140,7 +140,7 @@ class LocalStorageService {
 
   Future<bool> readContextAware() async {
     final box = _settingsBox();
-    return box?.get(_contextAwareKey, defaultValue: false) as bool? ?? false;
+    return box?.get(_contextAwareKey, defaultValue: true) as bool? ?? true;
   }
 
   Future<void> saveBackbone(String backbone) {

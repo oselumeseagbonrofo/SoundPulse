@@ -41,15 +41,15 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
   int _detectionCounter = 0;
 
   bool _monitoring = false;
-  bool _contextAware = false;
+  bool _contextAware = true;
   String _mode = "general";
   String _backbone = AppConfig.activeBackbone;
   String _personalisationLevel = "default";
   String? _activeCriticalAlert;
   int _tabIndex = 0;
   int _previousTabIndex = 0;
-  bool _vibrationEnabled = false;
-  bool _cameraFlashEnabled = false;
+  bool _vibrationEnabled = true;
+  bool _cameraFlashEnabled = true;
   String? _runtimeReadyBackbone;
   bool _isSyncing = false;
 
@@ -66,9 +66,10 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
   ];
 
   final List<String> _predictionWindow = <String>[];
+  final List<InferenceEvent> _windowEvents = <InferenceEvent>[];
   String? _activeNotifiedSound;
 
-  static const int _windowSize = 10;
+  static const int _windowSize = 3;
   static const double _onsetThreshold = 0.60;
   static const double _offsetThreshold = 0.20;
 
@@ -109,10 +110,10 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
     String storedMode = "general";
     String storedBackbone = "yamnet";
     String storedPersonalisationLevel = "default";
-    bool storedContextAware = false;
+    bool storedContextAware = true;
     List<CustomSoundSample> storedSounds = const <CustomSoundSample>[];
-    bool storedVibration = false;
-    bool storedCameraFlash = false;
+    bool storedVibration = true;
+    bool storedCameraFlash = true;
     List<Map<String, dynamic>> storedHistory = const <Map<String, dynamic>>[];
     List<Map<String, dynamic>> storedCustomClasses = const <Map<String, dynamic>>[];
     bool storedMonitoring = false;
@@ -132,10 +133,10 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
       storedMode = "general";
       storedBackbone = AppConfig.activeBackbone;
       storedPersonalisationLevel = "default";
-      storedContextAware = false;
+      storedContextAware = true;
       storedSounds = const <CustomSoundSample>[];
-      storedVibration = false;
-      storedCameraFlash = false;
+      storedVibration = true;
+      storedCameraFlash = true;
       storedHistory = const <Map<String, dynamic>>[];
       storedCustomClasses = const <Map<String, dynamic>>[];
       storedMonitoring = false;
@@ -298,8 +299,10 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
         (event.isBackground || event.isUnknown) ? "background" : event.label;
     // 2. Add to prediction window
     _predictionWindow.add(label);
+    _windowEvents.add(event);
     if (_predictionWindow.length > _windowSize) {
       _predictionWindow.removeAt(0);
+      _windowEvents.removeAt(0);
     }
 
     // 3. Count frequencies in the sliding window
@@ -308,129 +311,145 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
       frequencies[l] = (frequencies[l] ?? 0) + 1;
     }
 
-    final String? active = _activeNotifiedSound;
+    // 4. Offset check: If the currently active sound falls below offset threshold, release the latch
+    if (_activeNotifiedSound != null) {
+      final int activeCount = frequencies[_activeNotifiedSound!] ?? 0;
+      final double activeRatio = activeCount / _predictionWindow.length;
+      if (activeRatio < _offsetThreshold) {
+        _activeNotifiedSound = null;
+      }
+    }
 
-    if (active == null) {
-      // 4. Onset check: Look for a non-background label that meets the onset threshold
-      String? candidateLabel;
-      int maxCount = 0;
-      frequencies.forEach((String key, int count) {
-        if (key != "background" && count > maxCount) {
-          maxCount = count;
-          candidateLabel = key;
+    // 5. Onset check: Look for a non-background label that meets the onset threshold
+    // Exclude _activeNotifiedSound so an already-notified sound (e.g. door_knock) never shadows a new sound (e.g. speech)
+    String? candidateLabel;
+    int maxCount = 0;
+    frequencies.forEach((String key, int count) {
+      if (key != "background" && key != _activeNotifiedSound && count > maxCount) {
+        maxCount = count;
+        candidateLabel = key;
+      }
+    });
+
+    if (candidateLabel != null && candidateLabel != _activeNotifiedSound) {
+      final double ratio = maxCount / _predictionWindow.length;
+      if (maxCount >= 2 && ratio >= _onsetThreshold) {
+        // Load user overrides and check if detection is active
+        final Map<String, dynamic>? userOverrides = await _storageService.readClassConfig(candidateLabel!);
+        final bool enabled = userOverrides == null || (userOverrides["enabled"] as bool? ?? true);
+        if (!enabled) {
+          return;
         }
-      });
 
-      if (candidateLabel != null) {
-        final double ratio = maxCount / _predictionWindow.length;
-        if (ratio >= _onsetThreshold) {
-          // Load user overrides and check if detection is active
-          final Map<String, dynamic>? userOverrides = await _storageService.readClassConfig(candidateLabel!);
-          final bool enabled = userOverrides == null || (userOverrides["enabled"] as bool? ?? true);
-          if (!enabled) {
-            _activeNotifiedSound = null;
-            return;
-          }
-
-          // Onset triggered!
-          _activeNotifiedSound = candidateLabel;
-
-          final InferenceEvent evaluatedEvent = InferenceEvent(
-            label: candidateLabel!,
-            confidenceTier: event.confidenceTier,
-            confidence: event.confidence,
-            isUnknown: event.isUnknown,
-            isBackground: event.isBackground,
-            waveformSamples: event.waveformSamples,
-          );
-
-          // Evaluate event with the ContextManager and active mode settings
-          final AlertDecision decision = _contextManager.decideAlert(
-            event: evaluatedEvent,
-            activeMode: _mode,
-            userOverrides: userOverrides,
-            enabled: _contextAware,
-          );
-
-          // Dispatch visual and haptic modalities if NOT suppressed
-          if (!decision.suppressed) {
-            final String cleanSoundName = formatSoundLabel(candidateLabel!);
-            final String title = "Sound Detected!";
-            final String body =
-                "$cleanSoundName (${(decision.confidence * 100).toStringAsFixed(0)}% confidence)";
-
-            switch (decision.modality) {
-              case AlertModality.none:
-              case AlertModality.silentLog:
-                break;
-              case AlertModality.textOnly:
-                unawaited(_runtimeBridge.showNotification(title: title, body: body));
-                break;
-              case AlertModality.standardVibrationText:
-              case AlertModality.vibrationFlashText:
-                unawaited(_runtimeBridge.showNotification(title: title, body: body));
-                final String vibPattern = (userOverrides?["custom_vibration"] as String?) ?? "single";
-                final String flsPattern = (userOverrides?["custom_flash"] as String?) ?? "single";
-                unawaited(_triggerCustomAlertEffects(vibPattern, flsPattern));
-                break;
-              case AlertModality.criticalFullScreen:
-                unawaited(_runtimeBridge.showNotification(
-                  title: "CRITICAL ALERT: $cleanSoundName",
-                  body: "Sound Pulse detected $cleanSoundName.",
-                ));
-                // Critical alert continuous bypass haptic cues: uses long and strobe flash for absolute safety
-                unawaited(_triggerCustomAlertEffects("long", "strobe"));
-                _showCriticalAlert(candidateLabel!);
-                break;
+        // Onset triggered! Pick the peak-confidence event for this class inside the active window
+        _activeNotifiedSound = candidateLabel;
+        InferenceEvent candidateEvent = event;
+        double peakConfidence = -1.0;
+        for (int i = 0; i < _predictionWindow.length; i += 1) {
+          if (_predictionWindow[i] == candidateLabel) {
+            final InferenceEvent ev = _windowEvents[i];
+            if (ev.confidence > peakConfidence) {
+              peakConfidence = ev.confidence;
+              candidateEvent = ev;
             }
           }
-
-          final String detectionId =
-              "${DateTime.now().microsecondsSinceEpoch}_${_detectionCounter++}";
-          final DateTime capturedAt = DateTime.now();
-          final List<double> waveformSamples =
-              List<double>.from(event.waveformSamples, growable: false);
-          final String audioFilePath = waveformSamples.isEmpty
-              ? ""
-              : await _persistDetectionAudioClip(detectionId, waveformSamples);
-
-          if (!mounted) {
-            await _deleteDetectionFile(audioFilePath);
-            return;
-          }
-
-          final InferenceEvent finalEvent = InferenceEvent(
-            label: candidateLabel!,
-            confidenceTier: event.confidenceTier,
-            confidence: decision.confidence, // Use boosted confidence if any!
-            isUnknown: event.isUnknown,
-            isBackground: event.isBackground,
-            waveformSamples: event.waveformSamples,
-          );
-
-          setState(() {
-            _history.insert(
-              0,
-              MonitorHistoryEntry(
-                id: detectionId,
-                event: finalEvent,
-                capturedAt: capturedAt,
-                waveformSamples: waveformSamples,
-                audioFilePath: audioFilePath,
-              ),
-            );
-          });
-
-          await _cleanupAndSortHistory();
         }
-      }
-    } else {
-      // 5. Offset check: Check if the currently active sound falls below offset threshold
-      final int count = frequencies[active] ?? 0;
-      final double ratio = count / _predictionWindow.length;
-      if (ratio < _offsetThreshold) {
-        // Offset triggered! Clear the active state
-        _activeNotifiedSound = null;
+
+        final InferenceEvent evaluatedEvent = InferenceEvent(
+          label: candidateLabel!,
+          confidenceTier: candidateEvent.confidenceTier,
+          confidence: candidateEvent.confidence,
+          isUnknown: false,
+          isBackground: false,
+          waveformSamples: candidateEvent.waveformSamples,
+        );
+
+        // Evaluate event with the ContextManager and active mode settings
+        final AlertDecision decision = _contextManager.decideAlert(
+          event: evaluatedEvent,
+          activeMode: _mode,
+          userOverrides: userOverrides,
+          enabled: _contextAware,
+        );
+
+        // Dispatch visual and haptic modalities if NOT suppressed
+        if (!decision.suppressed) {
+          final String cleanSoundName = formatSoundLabel(candidateLabel!);
+          final String title = "Sound Detected!";
+          final String body =
+              "$cleanSoundName (${(decision.confidence * 100).toStringAsFixed(0)}% confidence)";
+
+          switch (decision.modality) {
+            case AlertModality.none:
+            case AlertModality.silentLog:
+              break;
+            case AlertModality.textOnly:
+              unawaited(_runtimeBridge.showNotification(title: title, body: body));
+              break;
+            case AlertModality.standardVibrationText:
+              unawaited(_runtimeBridge.showNotification(title: title, body: body));
+              final String vibPattern = (userOverrides?["custom_vibration"] as String?) ?? "single";
+              unawaited(_triggerCustomAlertEffects(vibPattern, "none"));
+              break;
+            case AlertModality.vibrationFlashText:
+              unawaited(_runtimeBridge.showNotification(title: title, body: body));
+              final String vibPattern = (userOverrides?["custom_vibration"] as String?) ?? "single";
+              final String flsPattern = (userOverrides?["custom_flash"] as String?) ?? "single";
+              unawaited(_triggerCustomAlertEffects(vibPattern, flsPattern));
+              break;
+            case AlertModality.criticalFullScreen:
+              unawaited(_runtimeBridge.showNotification(
+                title: "CRITICAL ALERT: $cleanSoundName",
+                body: "Sound Pulse detected $cleanSoundName.",
+              ));
+              // Critical alert continuous bypass haptic cues: uses long and strobe flash for absolute safety
+              unawaited(_triggerCustomAlertEffects("long", "strobe"));
+              _showCriticalAlert(candidateLabel!);
+              break;
+          }
+        }
+
+        final String detectionId =
+            "${DateTime.now().microsecondsSinceEpoch}_${_detectionCounter++}";
+        final DateTime capturedAt = DateTime.now();
+        final List<double> waveformSamples =
+            List<double>.from(candidateEvent.waveformSamples, growable: false);
+        final String audioFilePath = waveformSamples.isEmpty
+            ? ""
+            : await _persistDetectionAudioClip(detectionId, waveformSamples);
+
+        if (!mounted) {
+          await _deleteDetectionFile(audioFilePath);
+          return;
+        }
+
+        final String finalConfidenceTier = decision.confidence >= 0.80
+            ? "high"
+            : (decision.confidence >= ContextManager.mediumConfidenceFloor ? "medium" : "low");
+
+        final InferenceEvent finalEvent = InferenceEvent(
+          label: candidateLabel!,
+          confidenceTier: finalConfidenceTier,
+          confidence: decision.confidence, // Use boosted confidence if any!
+          isUnknown: false,
+          isBackground: false,
+          waveformSamples: candidateEvent.waveformSamples,
+        );
+
+        setState(() {
+          _history.insert(
+            0,
+            MonitorHistoryEntry(
+              id: detectionId,
+              event: finalEvent,
+              capturedAt: capturedAt,
+              waveformSamples: waveformSamples,
+              audioFilePath: audioFilePath,
+            ),
+          );
+        });
+
+        await _cleanupAndSortHistory();
       }
     }
   }
@@ -670,6 +689,35 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
     await _applyPersonalizedPrototypes();
   }
 
+  List<double> _l2Normalize(List<double> vector) {
+    double sumSquares = 0.0;
+    for (final double v in vector) {
+      sumSquares += v * v;
+    }
+    final double norm = math.sqrt(sumSquares);
+    if (norm <= 1e-12) {
+      return List<double>.from(vector, growable: false);
+    }
+    return vector.map((double v) => v / norm).toList(growable: false);
+  }
+
+  List<double> _buildNormalizedCentroid(List<List<double>> embeddings) {
+    final int length = embeddings.first.length;
+    final List<double> centroid = List<double>.filled(length, 0.0);
+    for (final List<double> rawEmbedding in embeddings) {
+      final List<double> embedding = _l2Normalize(rawEmbedding);
+      for (int index = 0;
+          index < length && index < embedding.length;
+          index += 1) {
+        centroid[index] += embedding[index];
+      }
+    }
+    for (int index = 0; index < centroid.length; index += 1) {
+      centroid[index] /= embeddings.length;
+    }
+    return _l2Normalize(centroid);
+  }
+
   Future<void> _applyPersonalizedPrototypes() async {
     final List<String> classSlugs = _soundOptions.map((opt) => opt.slug).toList();
 
@@ -695,18 +743,7 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
           .toList(growable: false);
 
       if (embeddings.length >= minSamples) {
-        final int length = embeddings.first.length;
-        final List<double> centroid = List<double>.filled(length, 0.0);
-        for (final List<double> embedding in embeddings) {
-          for (int index = 0;
-              index < length && index < embedding.length;
-              index += 1) {
-            centroid[index] += embedding[index];
-          }
-        }
-        for (int index = 0; index < centroid.length; index += 1) {
-          centroid[index] /= embeddings.length;
-        }
+        final List<double> centroid = _buildNormalizedCentroid(embeddings);
 
         centroids[slug] = centroid;
         await _runtimeBridge.updatePrototype(
@@ -754,18 +791,7 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
       return;
     }
 
-    final int length = embeddings.first.length;
-    final List<double> centroid = List<double>.filled(length, 0.0);
-    for (final List<double> embedding in embeddings) {
-      for (int index = 0;
-          index < length && index < embedding.length;
-          index += 1) {
-        centroid[index] += embedding[index];
-      }
-    }
-    for (int index = 0; index < centroid.length; index += 1) {
-      centroid[index] /= embeddings.length;
-    }
+    final List<double> centroid = _buildNormalizedCentroid(embeddings);
 
     centroids[classSlug] = centroid;
     await _storageService.savePrototypeCentroids(centroids, sourceType: sourceType);

@@ -117,6 +117,7 @@ class ContextManager {
 
   // 15-second window parameter from the policy
   static const Duration _historyWindow = Duration(seconds: 15);
+  static const double mediumConfidenceFloor = 0.60;
 
   /// Default baseline sound class mappings to Priorities and Modalities.
   static const Map<String, EventPriority> _defaultPriorities = {
@@ -153,17 +154,25 @@ class ContextManager {
     required String activeMode,
     Map<String, dynamic>? userOverrides, // Custom overrides from class_config Hive box if any
     bool enabled = true,
+    DateTime? now,
   }) {
+    final DateTime timestamp = now ?? DateTime.now();
     if (!enabled) {
       final String rawSlug = event.label;
       final bool isBg = rawSlug == "background" || event.isBackground;
+      final bool isUnk = rawSlug == "unknown" || event.isUnknown;
+      final bool suppressed = isBg || isUnk;
       return AlertDecision(
         classSlug: rawSlug,
         priority: _defaultPriorities[rawSlug] ?? EventPriority.low,
-        modality: isBg ? AlertModality.none : (_defaultModalities[rawSlug] ?? AlertModality.silentLog),
+        modality: isBg
+            ? AlertModality.none
+            : (isUnk ? AlertModality.silentLog : (_defaultModalities[rawSlug] ?? AlertModality.silentLog)),
         confidence: event.confidence,
-        suppressed: isBg,
-        suppressionReason: isBg ? "Suppressed ambient background hum." : "",
+        suppressed: suppressed,
+        suppressionReason: isBg
+            ? "Suppressed ambient background hum."
+            : (isUnk ? "Suppressed unknown sound." : ""),
       );
     }
     final String rawSlug = event.label;
@@ -182,10 +191,9 @@ class ContextManager {
     }
 
     // 1. Garbage collect the rolling event queue to strictly keep only last 15 seconds.
-    final DateTime now = DateTime.now();
-    _recentEventsBuffer.removeWhere((entry) => now.difference(entry.timestamp) > _historyWindow);
+    _recentEventsBuffer.removeWhere((entry) => timestamp.difference(entry.timestamp) > _historyWindow);
 
-    // 2. Suppress Ambient Background hum immediately
+    // 2. Suppress Ambient Background hum or Unknown rejections immediately
     if (rawSlug == "background" || event.isBackground) {
       return AlertDecision(
         classSlug: "background",
@@ -194,6 +202,17 @@ class ContextManager {
         confidence: rawConfidence,
         suppressed: true,
         suppressionReason: "Suppressed ambient background hum.",
+      );
+    }
+
+    if (rawSlug == "unknown" || event.isUnknown) {
+      return AlertDecision(
+        classSlug: "unknown",
+        priority: EventPriority.low,
+        modality: AlertModality.silentLog,
+        confidence: rawConfidence,
+        suppressed: true,
+        suppressionReason: "Suppressed unknown sound per active mode policy.",
       );
     }
 
@@ -244,17 +263,11 @@ class ContextManager {
       }
     }
 
-    // Add current event to in-memory history buffer
-    _recentEventsBuffer.add(TemporalEventEntry(
-      slug: rawSlug,
-      timestamp: now,
-      confidence: finalConfidence,
-    ));
-
-    // 5. Active Context Mode Policy Rules
+    // 5. Active Context Mode Policy Rules & Confidence Gating
     bool suppressed = false;
     String suppressionReason = "";
     AlertModality decidedModality = modality;
+    bool confidenceSuppressed = false;
 
     // Check if the sound is allowed in the active mode
     bool isAllowed = true;
@@ -290,10 +303,24 @@ class ContextManager {
       }
     }
 
+    // Speech requires medium or high confidence (>= 0.60) in Sleep and Bathroom modes per policy contract
+    if (isAllowed &&
+        rawSlug == "speech" &&
+        (activeMode == "sleep" || activeMode == "bathroom") &&
+        finalConfidence < mediumConfidenceFloor) {
+      isAllowed = false;
+      confidenceSuppressed = true;
+    }
+
     if (!isAllowed) {
       suppressed = true;
       decidedModality = AlertModality.silentLog;
-      suppressionReason = "Suppressed sound class '$rawSlug' in $activeMode mode per preferences.";
+      if (confidenceSuppressed) {
+        suppressionReason =
+            "Suppressed low-confidence speech (${finalConfidence.toStringAsFixed(2)} < ${mediumConfidenceFloor.toStringAsFixed(2)}).";
+      } else {
+        suppressionReason = "Suppressed sound class '$rawSlug' in $activeMode mode per preferences.";
+      }
     } else {
       // If allowed, apply mode-specific modality enhancements if there's no custom mode override
       if (!hasModeOverride) {
@@ -319,7 +346,7 @@ class ContextManager {
     if (!suppressed && decidedModality != AlertModality.none && decidedModality != AlertModality.silentLog) {
       final DateTime? lastAlert = _lastAlertTimestamps[rawSlug];
       if (lastAlert != null) {
-        final Duration elapsed = now.difference(lastAlert);
+        final Duration elapsed = timestamp.difference(lastAlert);
         Duration minWindow;
         switch (priority) {
           case EventPriority.critical:
@@ -345,9 +372,14 @@ class ContextManager {
       }
     }
 
-    // Update last alert timestamp if successfully alert-routed
+    // Update last alert timestamp and recent events buffer only if successfully alert-routed
     if (!suppressed && decidedModality != AlertModality.none && decidedModality != AlertModality.silentLog) {
-      _lastAlertTimestamps[rawSlug] = now;
+      _lastAlertTimestamps[rawSlug] = timestamp;
+      _recentEventsBuffer.add(TemporalEventEntry(
+        slug: rawSlug,
+        timestamp: timestamp,
+        confidence: finalConfidence,
+      ));
     }
 
     return AlertDecision(

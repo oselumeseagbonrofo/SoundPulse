@@ -306,6 +306,126 @@ void main() {
       expect(find.text('Settings & Context Rules'), findsNothing);
       expect(find.text('Sound Pulse'), findsOneWidget);
     });
+
+    test('Speech 0.60 confidence gate in Sleep/Bathroom and knock_then_speech boost rescue', () {
+      final t0 = DateTime(2026, 11, 15, 12, 0, 0);
+
+      // 1. Unboosted low-confidence speech (0.58 < 0.60) in Sleep mode is suppressed
+      final unboostedSleepSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "low", confidence: 0.58, isUnknown: false, isBackground: false),
+        activeMode: "sleep",
+        now: t0,
+      );
+      expect(unboostedSleepSpeech.suppressed, isTrue);
+      expect(unboostedSleepSpeech.chainBoostApplied, isFalse);
+      expect(unboostedSleepSpeech.modality, AlertModality.silentLog);
+      expect(unboostedSleepSpeech.suppressionReason, contains("0.58 < 0.60"));
+
+      // 2. Unboosted low-confidence speech (0.58 < 0.60) in Bathroom mode is suppressed
+      final unboostedBathroomSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "low", confidence: 0.58, isUnknown: false, isBackground: false),
+        activeMode: "bathroom",
+        now: t0.add(const Duration(seconds: 1)),
+      );
+      expect(unboostedBathroomSpeech.suppressed, isTrue);
+      expect(unboostedBathroomSpeech.chainBoostApplied, isFalse);
+
+      // 3. Door knock in Sleep mode alerts and enters recent events buffer
+      final knockDec = manager.decideAlert(
+        event: InferenceEvent(label: "door_knock", confidenceTier: "high", confidence: 0.80, isUnknown: false, isBackground: false),
+        activeMode: "sleep",
+        now: t0.add(const Duration(seconds: 2)),
+      );
+      expect(knockDec.suppressed, isFalse);
+
+      // 4. Borderline speech (0.58) 2s after door_knock gets +0.05 boost -> 0.63 >= 0.60 and alerts!
+      final rescuedSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "low", confidence: 0.58, isUnknown: false, isBackground: false),
+        activeMode: "sleep",
+        now: t0.add(const Duration(seconds: 4)),
+      );
+      expect(rescuedSpeech.chainBoostApplied, isTrue);
+      expect(rescuedSpeech.confidence, closeTo(0.63, 0.001));
+      expect(rescuedSpeech.suppressed, isFalse);
+      expect(rescuedSpeech.modality, AlertModality.vibrationFlashText);
+
+      // 5. After 15s window expires (>15s after knock), speech at 0.58 is no longer boosted and is suppressed
+      final expiredSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "low", confidence: 0.58, isUnknown: false, isBackground: false),
+        activeMode: "sleep",
+        now: t0.add(const Duration(seconds: 20)),
+      );
+      expect(expiredSpeech.chainBoostApplied, isFalse);
+      expect(expiredSpeech.suppressed, isTrue);
+    });
+
+    test('Suppressed door_knock does not pollute recent events buffer or trigger sequence boost', () {
+      final t0 = DateTime(2026, 11, 15, 13, 0, 0);
+
+      // Door knock in Focus mode is suppressed
+      final suppressedKnock = manager.decideAlert(
+        event: InferenceEvent(label: "door_knock", confidenceTier: "high", confidence: 0.85, isUnknown: false, isBackground: false),
+        activeMode: "focus",
+        now: t0,
+      );
+      expect(suppressedKnock.suppressed, isTrue);
+
+      // Subsequent speech 2s later in General mode should NOT receive a sequence boost
+      final subsequentSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "medium", confidence: 0.62, isUnknown: false, isBackground: false),
+        activeMode: "general",
+        now: t0.add(const Duration(seconds: 2)),
+      );
+      expect(subsequentSpeech.chainBoostApplied, isFalse);
+      expect(subsequentSpeech.confidence, closeTo(0.62, 0.001));
+    });
+
+    test('Unknown sounds are suppressed in both enabled and disabled ContextManager modes', () {
+      final unkEnabled = manager.decideAlert(
+        event: InferenceEvent(label: "unknown", confidenceTier: "low", confidence: 0.30, isUnknown: true, isBackground: false),
+        activeMode: "general",
+        enabled: true,
+      );
+      expect(unkEnabled.suppressed, isTrue);
+      expect(unkEnabled.modality, AlertModality.silentLog);
+
+      final unkDisabled = manager.decideAlert(
+        event: InferenceEvent(label: "unknown", confidenceTier: "low", confidence: 0.30, isUnknown: true, isBackground: false),
+        activeMode: "general",
+        enabled: false,
+      );
+      expect(unkDisabled.suppressed, isTrue);
+      expect(unkDisabled.modality, AlertModality.silentLog);
+    });
+
+    test('Unboosted speech uses standardVibrationText while knock_then_speech upgrades to vibrationFlashText', () {
+      final t0 = DateTime(2026, 11, 15, 14, 0, 0);
+
+      final unboostedSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "medium", confidence: 0.65, isUnknown: false, isBackground: false),
+        activeMode: "general",
+        now: t0,
+      );
+      expect(unboostedSpeech.suppressed, isFalse);
+      expect(unboostedSpeech.chainBoostApplied, isFalse);
+      expect(unboostedSpeech.modality, AlertModality.standardVibrationText);
+
+      // After cooldown (>45s), a doorbell followed by speech escalates speech to vibrationFlashText
+      manager.decideAlert(
+        event: InferenceEvent(label: "doorbell", confidenceTier: "high", confidence: 0.85, isUnknown: false, isBackground: false),
+        activeMode: "general",
+        now: t0.add(const Duration(seconds: 50)),
+      );
+      final boostedSpeech = manager.decideAlert(
+        event: InferenceEvent(label: "speech", confidenceTier: "medium", confidence: 0.65, isUnknown: false, isBackground: false),
+        activeMode: "general",
+        now: t0.add(const Duration(seconds: 53)),
+      );
+      expect(boostedSpeech.suppressed, isFalse);
+      expect(boostedSpeech.chainBoostApplied, isTrue);
+      expect(boostedSpeech.confidence, closeTo(0.70, 0.001));
+      expect(boostedSpeech.modality, AlertModality.vibrationFlashText);
+    });
   });
 }
 

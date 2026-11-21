@@ -52,6 +52,7 @@ fun main() {
     testSpeechPitchEstimator()
     testRuntimePolicyInvariants()
     testLiteRtRuntimeEngineIntegration()
+    testYamnetNativeWindowSlicingAndAudioSetScoring()
     println("PASS: Runtime verification harness checks succeeded")
 }
 
@@ -163,7 +164,16 @@ private fun testTinyCnnEmbeddingExtractor() {
             embeddingDim = 4,
         )
     val embedding = extractor.extractEmbedding(FloatArray(tinyCnnTestConfig().windowSamples) { 0.1f })
-    Assert.that(embedding.contentEquals(floatArrayOf(0f, 1f, 2f, 3f)), "TinyCNN embedding output mismatch")
+    val expectedNorm = kotlin.math.sqrt(14.0).toFloat()
+    Assert.near(embedding[0], 0f / expectedNorm, 1e-5f, "TinyCNN normalized embedding[0]")
+    Assert.near(embedding[1], 1f / expectedNorm, 1e-5f, "TinyCNN normalized embedding[1]")
+    Assert.near(embedding[2], 2f / expectedNorm, 1e-5f, "TinyCNN normalized embedding[2]")
+    Assert.near(embedding[3], 3f / expectedNorm, 1e-5f, "TinyCNN normalized embedding[3]")
+    var normSq = 0f
+    for (v in embedding) {
+        normSq += v * v
+    }
+    Assert.near(normSq, 1f, 1e-5f, "TinyCNN embedding must be unit L2-normalized")
 
     val input = interpreter.lastInput
     Assert.that(input is Array<*>, "TinyCNN interpreter should receive a 4D tensor")
@@ -274,6 +284,131 @@ private fun testLiteRtRuntimeEngineIntegration() {
     engine.stop()
     val stopped = engine.pushAudioPcm(floatArrayOf(1f, -1f, 1f, -1f))
     Assert.that(stopped.isEmpty(), "engine should stop emitting after stop()")
+}
+
+private fun testYamnetNativeWindowSlicingAndAudioSetScoring() {
+    // 1. Verify LiteRtEmbeddingExtractor center-slices 16,000 samples down to YAMNet's native 15,360-sample frame
+    var receivedSize = -1
+    var receivedFirstValue = -1f
+    val fakeYamnetInterpreter =
+        object : LiteRtInterpreter {
+            override fun getInputShape(): IntArray = intArrayOf(1)
+
+            override fun run(input: Any, output: Any) {
+                val wav = input as FloatArray
+                receivedSize = wav.size
+                receivedFirstValue = wav[0]
+                val emb = output as FloatArray
+                emb[0] = 3f
+                emb[1] = 4f
+            }
+
+            override fun runWithAudioSetScores(input: Any, embeddingOutput: FloatArray): FloatArray {
+                run(input, embeddingOutput)
+                val scores = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES)
+                scores[393] = 0.72f // Smoke detector, smoke alarm
+                scores[382] = 0.65f // Generic Alarm parent
+                return scores
+            }
+        }
+
+    val yamnetExtractor = LiteRtEmbeddingExtractor(fakeYamnetInterpreter, embeddingDim = 2)
+    val fullSecond = FloatArray(16_000) { it.toFloat() }
+    val out = yamnetExtractor.extractWithScores(fullSecond)
+    Assert.that(receivedSize == YAMNET_NATIVE_WINDOW_SAMPLES, "YAMNet extractor must slice 16,000 -> 15,360 samples")
+    Assert.near(receivedFirstValue, 320f, 1e-4f, "YAMNet slice should be centered (start offset 320)")
+    Assert.near(out.embedding[0], 0.6f, 1e-5f, "YAMNet embedding must be L2-normalized")
+    Assert.near(out.embedding[1], 0.8f, 1e-5f, "YAMNet embedding must be L2-normalized")
+    Assert.that(out.audioSetScores != null && out.audioSetScores!!.size == YAMNET_AUDIOSET_NUM_CLASSES, "AudioSet scores missing")
+
+    // 2. Verify YamnetAudioSetScorer + LiteRtRuntimeEngine routing:
+    //    - smoke alarm -> fire_alarm (beats generic Alarm parent)
+    //    - silence/pink noise -> background
+    //    - out-of-scope Music -> unknown
+    //    - user-recorded custom sound -> overrides cleanly
+    var nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES)
+    var nextEmb = floatArrayOf(1f, 0f)
+    val hybridExtractor =
+        object : EmbeddingExtractor {
+            override fun extractEmbedding(preprocessedWindow: FloatArray): FloatArray = nextEmb
+            override fun extractWithScores(preprocessedWindow: FloatArray): EmbeddingInferenceOutput =
+                EmbeddingInferenceOutput(embedding = nextEmb, audioSetScores = nextAudioSet)
+        }
+    val thresholds =
+        ThresholdConfig(
+            distanceThreshold = 0.85f,
+            loudnessFloorDbfs = -50f,
+            unknownRatioThreshold = 0.92f,
+            confidenceTiers = ConfidenceTiers(high = 0.8f, medium = 0.6f, low = 0.4f),
+            modes =
+                mapOf(
+                    "general" to ModeThresholds(0f, 0f, emptySet()),
+                    "focus" to ModeThresholds(-0.03f, 2f, setOf("dog_barking")),
+                    "sleep" to ModeThresholds(-0.08f, 4f, setOf("water_running")),
+                ),
+        )
+    val engine =
+        LiteRtRuntimeEngine(
+            preprocessing = PreprocessingConfig(4, 1, 1000, 500, 2, 2),
+            thresholds = thresholds,
+            embeddingExtractor = hybridExtractor,
+            prototypeScorer = PrototypeScorer(mapOf("speech" to floatArrayOf(0f, 1f))),
+        )
+    val loudPcm = floatArrayOf(0.5f, -0.5f, 0.5f, -0.5f)
+
+    // Smoke alarm vs generic Alarm parent
+    nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES).apply {
+        this[393] = 0.72f
+        this[382] = 0.65f
+    }
+    val fireRes = engine.inferWindow(loudPcm)
+    Assert.that(fireRes.label == "fire_alarm", "Smoke detector should classify as fire_alarm, got ${fireRes.label}")
+    Assert.that(fireRes.confidence >= 0.70f, "Fire alarm confidence should reflect AudioSet probability, got ${fireRes.confidence}")
+
+    // Door knock vs generic Door parent
+    nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES).apply {
+        this[353] = 0.55f // Knock
+        this[348] = 0.60f // Door parent
+    }
+    val knockRes = engine.inferWindow(loudPcm)
+    Assert.that(knockRes.label == "door_knock", "Knock + Door parent should classify as door_knock, got ${knockRes.label}")
+
+    // Silence / ambient noise -> background (not silence-corrupted door_knock!)
+    nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES).apply {
+        this[494] = 0.98f // Silence
+    }
+    val silenceRes = engine.inferWindow(loudPcm)
+    Assert.that(silenceRes.label == "background" && silenceRes.flags.isBackground, "Silence must classify as background")
+
+    // Out-of-scope Music -> unknown
+    nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES).apply {
+        this[137] = 0.92f // Music
+        this[0] = 0.05f   // Faint speech leak
+    }
+    val musicRes = engine.inferWindow(loudPcm)
+    Assert.that(musicRes.label == "unknown" && musicRes.flags.isUnknown, "Dominant Music should route to unknown, got ${musicRes.label}")
+
+    // User-recorded custom sound overrides AudioSet when embedding matches
+    engine.updatePrototype("custom_kettle", floatArrayOf(1f, 0f))
+    nextEmb = floatArrayOf(1f, 0f)
+    nextAudioSet = FloatArray(YAMNET_AUDIOSET_NUM_CLASSES).apply {
+        this[494] = 0.10f
+    }
+    val customRes = engine.inferWindow(loudPcm)
+    Assert.that(customRes.label == "custom_kettle", "Custom user prototype should trigger custom_kettle, got ${customRes.label}")
+    Assert.that(customRes.confidence >= 0.85f, "Exact custom prototype match should yield high confidence, got ${customRes.confidence}")
+
+    // Calibrated prototype-only confidence (TinyCNN / non-AudioSet path)
+    val protoOnlyEngine =
+        LiteRtRuntimeEngine(
+            preprocessing = PreprocessingConfig(4, 1, 1000, 500, 2, 2),
+            thresholds = thresholds,
+            embeddingExtractor = FakeEmbeddingExtractor(floatArrayOf(0.95f, 0.31225f)), // d^2 ~ 0.10 to [1,0], ~ 1.38 to [0,1]
+            prototypeScorer = PrototypeScorer(mapOf("speech" to floatArrayOf(1f, 0f), "dog_barking" to floatArrayOf(0f, 1f))),
+        )
+    val protoRes = protoOnlyEngine.inferWindow(loudPcm)
+    Assert.that(protoRes.label == "speech", "Prototype-only path should classify speech")
+    Assert.that(protoRes.confidence >= 0.80f, "Strong unit-sphere prototype match should produce high confidence, got ${protoRes.confidence}")
 }
 
 private fun tinyCnnTestConfig(): PreprocessingConfig =
