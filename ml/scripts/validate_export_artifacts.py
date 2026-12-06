@@ -70,8 +70,8 @@ def _validate_manifest_shape(manifest: dict[str, Any], check: dict[str, Any]) ->
                 _fail(check, f"backbones[{index}] missing field: {key}")
 
         name = backbone.get("name")
-        if name not in {"tiny_cnn", "yamnet"}:
-            _fail(check, f"backbones[{index}].name must be tiny_cnn|yamnet, found: {name}")
+        if name not in {"tiny_cnn", "yamnet", "embeddinggemma2"}:
+            _fail(check, f"backbones[{index}].name must be tiny_cnn|yamnet|embeddinggemma2, found: {name}")
         elif name in seen_names:
             _fail(check, f"Duplicate backbone entry: {name}")
         else:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc
 import math
+import os
 import sys
 import urllib.request
 from functools import partial
@@ -48,6 +49,11 @@ CHECKPOINT_URLS = {
 EFFICIENTAT_MN10_EMBEDDING_DIM = 960
 PANNS_MOBILENETV1_EMBEDDING_DIM = 1024
 CED_TINY_EMBEDDING_DIM = 192
+EMBEDDING_GEMMA_2_EMBEDDING_DIM = 512
+EMBEDDING_GEMMA_2_LITERT_DIR = PRETRAINED_DIR / "embeddinggemma2_audio_litert"
+EMBEDDING_GEMMA_2_CHUNK_WINDOW = 51
+EMBEDDING_GEMMA_2_CHUNK_OVERLAP = 3
+EMBEDDING_GEMMA_2_CHUNK_STRIDE = 48
 
 
 def ensure_checkpoint(backbone_key: str, checkpoint_dir: Path = PRETRAINED_DIR) -> Path:
@@ -696,3 +702,179 @@ def extract_ced_tiny_embedding(model: CedTinyForAudioClassification, audio_path:
         _, pooled = model.extract_features(wave_tensor)
         embedding = pooled.squeeze(0).cpu().numpy()
     return _l2_normalize(embedding)
+
+
+# ============================================================================
+# 4. EmbeddingGemma 2 (Audio Encoder Only via Pure LiteRT)
+# ============================================================================
+
+
+def _build_gemma4_mel_filters(
+    *,
+    num_frequency_bins: int = 257,
+    num_mel_filters: int = 128,
+    min_frequency: float = 0.0,
+    max_frequency: float = 8000.0,
+    sampling_rate: int = 16000,
+) -> np.ndarray:
+    fft_freqs = np.linspace(0.0, sampling_rate / 2.0, num_frequency_bins, dtype=np.float64)
+    mel_min = 2595.0 * np.log10(1.0 + min_frequency / 700.0)
+    mel_max = 2595.0 * np.log10(1.0 + max_frequency / 700.0)
+    mel_pts = np.linspace(mel_min, mel_max, num_mel_filters + 2, dtype=np.float64)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    filters = np.zeros((num_frequency_bins, num_mel_filters), dtype=np.float64)
+    for m in range(num_mel_filters):
+        lo, mid, hi = hz_pts[m], hz_pts[m + 1], hz_pts[m + 2]
+        filters[:, m] = np.maximum(
+            0.0,
+            np.minimum((fft_freqs - lo) / (mid - lo), (hi - fft_freqs) / (hi - mid)),
+        )
+    return filters
+
+
+_GEMMA4_HANN_WINDOW = (
+    0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(320, dtype=np.float64) / 320.0)
+).astype(np.float32)
+_GEMMA4_MEL_FILTERS = _build_gemma4_mel_filters()
+
+
+def compute_gemma4_log_mel_features(
+    waveform: np.ndarray,
+    *,
+    max_length: int = 480_000,
+    pad_to_multiple_of: int = 128,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes Gemma4AudioFeatureExtractor-compatible 128-bin HTK log-mel frames and mask."""
+    wav = np.asarray(waveform, dtype=np.float32).reshape(-1)[:max_length]
+    mask_1d = np.ones(wav.shape[0], dtype=np.int64)
+    rem = wav.shape[0] % pad_to_multiple_of
+    if rem != 0:
+        pad = pad_to_multiple_of - rem
+        wav = np.pad(wav, (0, pad), mode="constant")
+        mask_1d = np.pad(mask_1d, (0, pad), mode="constant")
+
+    # Semicausal padding matches Gemma4AudioFeatureExtractor (frame_length // 2 = 160).
+    wav = np.pad(wav, (160, 0), mode="constant")
+    mask_1d = np.pad(mask_1d, (160, 0), mode="constant")
+
+    frame_size_for_unfold = 321
+    hop_length = 160
+    num_frames = (wav.shape[0] - frame_size_for_unfold) // hop_length + 1
+    if num_frames <= 0:
+        return np.zeros((0, 128), dtype=np.float32), np.zeros((0,), dtype=bool)
+
+    frames = np.lib.stride_tricks.as_strided(
+        wav,
+        shape=(num_frames, frame_size_for_unfold),
+        strides=(wav.strides[0] * hop_length, wav.strides[0]),
+    )[:, :-1]
+    stft = np.fft.rfft(frames * _GEMMA4_HANN_WINDOW, n=512, axis=-1)
+    mel_spec = np.matmul(np.abs(stft), _GEMMA4_MEL_FILTERS)
+    log_mel = np.log(mel_spec + 1e-3)
+
+    frame_end_indices = np.arange(num_frames) * hop_length + frame_size_for_unfold - 1
+    frame_mask = mask_1d[frame_end_indices].astype(bool)
+    log_mel = (log_mel * frame_mask[:, None]).astype(np.float32)
+    return log_mel, frame_mask
+
+
+class EmbeddingGemma2LiteRtAudioModel:
+    """Runs EmbeddingGemma 2's standalone audio encoder + audio adapter via LiteRT."""
+
+    def __init__(self, encoder_interpreter: Any, adapter_interpreter: Any) -> None:
+        self.encoder_interpreter = encoder_interpreter
+        self.adapter_interpreter = adapter_interpreter
+        self.encoder_runner = encoder_interpreter.get_signature_runner("serving_default")
+        self.adapter_runner = adapter_interpreter.get_signature_runner("audio_adapter_12")
+        self._encoder_input_details = self.encoder_runner.get_input_details()
+
+    def _init_state(self) -> dict[str, np.ndarray]:
+        return {
+            name: np.zeros(detail["shape"], dtype=detail["dtype"])
+            for name, detail in self._encoder_input_details.items()
+            if name not in ("segment_values", "segment_mask")
+        }
+
+    def encode_waveform(self, waveform: np.ndarray) -> np.ndarray:
+        mel, mask = compute_gemma4_log_mel_features(waveform)
+        overlap = EMBEDDING_GEMMA_2_CHUNK_OVERLAP
+        window = EMBEDDING_GEMMA_2_CHUNK_WINDOW
+        stride = EMBEDDING_GEMMA_2_CHUNK_STRIDE
+
+        mel = np.concatenate([np.zeros((overlap, 128), dtype=np.float32), mel], axis=0)
+        mask = np.concatenate([np.zeros((overlap,), dtype=bool), mask], axis=0)
+        total_frames = mel.shape[0]
+        state = self._init_state()
+
+        token_chunks: list[np.ndarray] = []
+        pos = 0
+        while pos + window <= total_frames or pos + overlap < total_frames:
+            chunk_len = min(window, total_frames - pos)
+            seg_val = np.zeros((1, window, 128), dtype=np.float32)
+            seg_msk = np.zeros((1, window), dtype=bool)
+            seg_val[0, :chunk_len, :] = mel[pos : pos + chunk_len]
+            seg_msk[0, :chunk_len] = mask[pos : pos + chunk_len]
+
+            outs = self.encoder_runner(segment_values=seg_val, segment_mask=seg_msk, **state)
+            for name in state:
+                if name in outs:
+                    state[name] = outs[name]
+
+            out_mask = outs["mask"][0]
+            valid_tokens = 0
+            for idx in range(len(out_mask) - 1, -1, -1):
+                if out_mask[idx]:
+                    valid_tokens = idx + 1
+                    break
+            if valid_tokens > 0:
+                projected = self.adapter_runner(features=outs["features"], mask=outs["mask"])["output_0"]
+                token_chunks.append(projected[0, :valid_tokens, :])
+            pos += stride
+
+        if not token_chunks:
+            return np.zeros((EMBEDDING_GEMMA_2_EMBEDDING_DIM,), dtype=np.float32)
+
+        all_tokens = np.concatenate(token_chunks, axis=0)
+        pooled = all_tokens.mean(axis=0).astype(np.float32)
+        return _l2_normalize(pooled)
+
+
+def ensure_embeddinggemma2_audio_litert(model_dir: Path = EMBEDDING_GEMMA_2_LITERT_DIR) -> tuple[Path, Path]:
+    encoder_path = model_dir / "audio_encoder.tflite"
+    adapter_path = model_dir / "audio_adapter.tflite"
+    if (
+        encoder_path.exists()
+        and encoder_path.stat().st_size > 0
+        and adapter_path.exists()
+        and adapter_path.stat().st_size > 0
+    ):
+        return encoder_path, adapter_path
+
+    scripts_dir = PROJECT_ROOT / "ml" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from extract_embeddinggemma2_audio_litert import extract_audio_tflite_models
+
+    return extract_audio_tflite_models(output_dir=model_dir)
+
+
+def load_embeddinggemma2_audio_model(
+    model_dir: Optional[Path] = None,
+    num_threads: Optional[int] = None,
+) -> EmbeddingGemma2LiteRtAudioModel:
+    from ai_edge_litert.interpreter import Interpreter
+
+    target_dir = model_dir or EMBEDDING_GEMMA_2_LITERT_DIR
+    encoder_path, adapter_path = ensure_embeddinggemma2_audio_litert(target_dir)
+    threads = num_threads or min(os.cpu_count() or 4, 8)
+    encoder_interp = Interpreter(model_path=str(encoder_path), num_threads=threads)
+    adapter_interp = Interpreter(model_path=str(adapter_path), num_threads=threads)
+    return EmbeddingGemma2LiteRtAudioModel(encoder_interp, adapter_interp)
+
+
+def extract_embeddinggemma2_audio_embedding(
+    model: EmbeddingGemma2LiteRtAudioModel,
+    audio_path: str,
+) -> np.ndarray:
+    waveform = _load_waveform(audio_path, target_sr=16000, min_samples=16000)
+    return model.encode_waveform(waveform)

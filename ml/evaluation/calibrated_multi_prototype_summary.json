@@ -1,0 +1,44 @@
+{
+  "yamnet": {
+    "backbone": "yamnet",
+    "raw_off_diag_cosine": 0.4629,
+    "centered_off_diag_cosine": -0.1122,
+    "softmax_temperature": 0.1102,
+    "unknown_logit_threshold": 0.34,
+    "min_foreground_probability": 0.35,
+    "test_accuracy_effective": 0.6544,
+    "background_non_alert_rate": 0.8333,
+    "unknown_non_alert_rate": 0.5897,
+    "correct_fg_confidence_median": 0.8439,
+    "correct_fg_confidence_p90": 0.9745,
+    "wrong_fg_confidence_median": 0.4776
+  },
+  "tiny_cnn": {
+    "backbone": "tiny_cnn",
+    "raw_off_diag_cosine": 0.3507,
+    "centered_off_diag_cosine": -0.1006,
+    "softmax_temperature": 0.1103,
+    "unknown_logit_threshold": 0.34,
+    "min_foreground_probability": 0.35,
+    "test_accuracy_effective": 0.6483,
+    "background_non_alert_rate": 0.8611,
+    "unknown_non_alert_rate": 0.6154,
+    "correct_fg_confidence_median": 0.8284,
+    "correct_fg_confidence_p90": 0.9813,
+    "wrong_fg_confidence_median": 0.4923
+  },
+  "embeddinggemma2": {
+    "backbone": "embeddinggemma2",
+    "raw_off_diag_cosine": 0.799,
+    "centered_off_diag_cosine": -0.0859,
+    "softmax_temperature": 0.1208,
+    "unknown_logit_threshold": 0.34,
+    "min_foreground_probability": 0.35,
+    "test_accuracy_effective": 0.575,
+    "background_non_alert_rate": 0.875,
+    "unknown_non_alert_rate": 0.525,
+    "correct_fg_confidence_median": 0.5652,
+    "correct_fg_confidence_p90": 0.8287,
+    "wrong_fg_confidence_median": 0.4172
+  }
+}

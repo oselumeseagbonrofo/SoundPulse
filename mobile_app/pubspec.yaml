@@ -29,10 +29,17 @@ flutter:
     - assets/config/preprocessing_config.json
     - assets/config/threshold_defaults.json
     - assets/config/context_aware_alert_policy.json
+    - assets/models/ced_tiny/ced_tiny_embedding.tflite
+    - assets/models/ced_tiny/prototype_store.json
+    - assets/models/ced_tiny/threshold_defaults.json
     - assets/models/tiny_cnn/tinycnn_embedding.tflite
     - assets/models/tiny_cnn/prototype_store.json
     - assets/models/tiny_cnn/threshold_defaults.json
     - assets/models/yamnet/yamnet_embedding.tflite
     - assets/models/yamnet/prototype_store.json
     - assets/models/yamnet/threshold_defaults.json
+    - assets/models/embeddinggemma2/audio_encoder.tflite
+    - assets/models/embeddinggemma2/audio_adapter.tflite
+    - assets/models/embeddinggemma2/prototype_store.json
+    - assets/models/embeddinggemma2/threshold_defaults.json
 

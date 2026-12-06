@@ -297,6 +297,12 @@ void main() {
       // Verify settings view is rendered
       expect(find.text('Settings & Context Rules'), findsOneWidget);
       expect(find.text('Context-Aware Routing'), findsOneWidget);
+      expect(find.text('Embedding Backbone'), findsOneWidget);
+      expect(find.text('EmbeddingGemma 2 (512-d Audio)'), findsOneWidget);
+
+      // Select EmbeddingGemma 2 backbone in Settings
+      await tester.tap(find.text('EmbeddingGemma 2 (512-d Audio)'));
+      await tester.pumpAndSettle();
 
       // Tap settings back button to return to previous tab
       await tester.tap(find.byIcon(Icons.arrow_back).first);

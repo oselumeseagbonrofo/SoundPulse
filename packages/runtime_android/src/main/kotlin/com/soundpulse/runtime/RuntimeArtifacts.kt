@@ -19,6 +19,8 @@ data class PreprocessingConfig(
     val hopDurationMs: Int,
     val tinyCnnEmbeddingDim: Int,
     val yamnetEmbeddingDim: Int,
+    val embeddingGemma2EmbeddingDim: Int = 512,
+    val cedTinyEmbeddingDim: Int = 192,
     val stft: StftConfig = StftConfig(),
     val mel: MelConfig = MelConfig(),
     val normalization: NormalizationConfig = NormalizationConfig(),
@@ -70,6 +72,15 @@ data class ThresholdConfig(
     val unknownRatioThreshold: Float,
     val confidenceTiers: ConfidenceTiers,
     val modes: Map<String, ModeThresholds>,
+    val softmaxTemperature: Float = 0.10f,
+    val unknownLogitThreshold: Float = 0.30f,
+    val minForegroundProbability: Float = 0.35f,
+)
+
+data class PrototypeStoreData(
+    val multiPrototypes: Map<String, List<FloatArray>>,
+    val embeddingMean: FloatArray? = null,
+    val embeddingStd: FloatArray? = null,
 )
 
 data class RuntimeArtifacts(
@@ -77,6 +88,8 @@ data class RuntimeArtifacts(
     val preprocessing: PreprocessingConfig,
     val thresholds: ThresholdConfig,
     val prototypes: Map<String, FloatArray>,
+    val prototypeStore: PrototypeStoreData =
+        PrototypeStoreData(prototypes.mapValues { listOf(it.value) }),
 )
 
 object RuntimeArtifactLoader {
@@ -104,12 +117,15 @@ object RuntimeArtifactLoader {
         val preprocessingRoot = JSONObject(preprocessingConfigJson)
         val thresholdRoot = JSONObject(thresholdDefaultsJson)
         val prototypeRoot = JSONObject(prototypeStoreJson)
+        val storeData = parsePrototypeStoreData(prototypeRoot)
+        val primaryPrototypes = storeData.multiPrototypes.mapValues { (_, list) -> list.first() }
 
         return RuntimeArtifacts(
             classes = parseClasses(classRoot),
             preprocessing = parsePreprocessing(preprocessingRoot),
             thresholds = parseThresholds(thresholdRoot),
-            prototypes = parsePrototypeStore(prototypeRoot),
+            prototypes = primaryPrototypes,
+            prototypeStore = storeData,
         )
     }
 
@@ -143,6 +159,8 @@ object RuntimeArtifactLoader {
             hopDurationMs = audio.getInt("hop_duration_ms"),
             tinyCnnEmbeddingDim = embedding.getInt("tiny_cnn_dim"),
             yamnetEmbeddingDim = embedding.getInt("yamnet_dim"),
+            embeddingGemma2EmbeddingDim = embedding.optInt("embeddinggemma2_dim", 512),
+            cedTinyEmbeddingDim = embedding.optInt("ced_tiny_dim", 192),
             stft =
                 StftConfig(
                     nFft = stft.getInt("n_fft"),
@@ -195,18 +213,43 @@ object RuntimeArtifactLoader {
                     low = confidence.getDouble("low").toFloat(),
                 ),
             modes = modeEntries,
+            softmaxTemperature = root.optDouble("softmax_temperature", 0.10).toFloat(),
+            unknownLogitThreshold = root.optDouble("unknown_logit_threshold", 0.30).toFloat(),
+            minForegroundProbability = root.optDouble("min_foreground_probability", 0.35).toFloat(),
         )
     }
 
-    private fun parsePrototypeStore(root: JSONObject): Map<String, FloatArray> {
-        val prototypes = mutableMapOf<String, FloatArray>()
-        val keys = root.keys()
+    private fun parsePrototypeStoreData(root: JSONObject): PrototypeStoreData {
+        val meta = root.optJSONObject("_meta")
+        val embeddingMean = meta?.optJSONArray("embedding_mean")?.let(::jsonArrayToFloatArray)
+        val embeddingStd = meta?.optJSONArray("embedding_std")?.let(::jsonArrayToFloatArray)
+        val prototypesObject = root.optJSONObject("prototypes") ?: root
+
+        val multiPrototypes = LinkedHashMap<String, List<FloatArray>>()
+        val keys = prototypesObject.keys()
         while (keys.hasNext()) {
             val label = keys.next()
-            val values = root.getJSONArray(label)
-            prototypes[label] = jsonArrayToFloatArray(values)
+            if (label.startsWith("_")) continue
+            val rawArray = prototypesObject.optJSONArray(label) ?: continue
+            if (rawArray.length() == 0) continue
+
+            val firstElement = rawArray.opt(0)
+            if (firstElement is JSONArray) {
+                val subList = ArrayList<FloatArray>(rawArray.length())
+                for (i in 0 until rawArray.length()) {
+                    subList.add(jsonArrayToFloatArray(rawArray.getJSONArray(i)))
+                }
+                multiPrototypes[label] = subList
+            } else {
+                multiPrototypes[label] = listOf(jsonArrayToFloatArray(rawArray))
+            }
         }
-        return prototypes
+
+        return PrototypeStoreData(
+            multiPrototypes = multiPrototypes,
+            embeddingMean = embeddingMean,
+            embeddingStd = embeddingStd,
+        )
     }
 
     private fun jsonArrayToFloatArray(values: JSONArray): FloatArray {

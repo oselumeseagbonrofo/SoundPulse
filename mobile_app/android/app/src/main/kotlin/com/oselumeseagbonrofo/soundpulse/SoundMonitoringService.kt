@@ -42,6 +42,7 @@ class SoundMonitoringService : Service() {
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
 
     private var runtimeEngine: RuntimeEngine? = null
+    private var activeExtractorCloseable: AutoCloseable? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     @Volatile private var captureRunning: Boolean = false
@@ -52,12 +53,13 @@ class SoundMonitoringService : Service() {
     private var notificationIdCounter = 1000
 
     private var activeMode: String = "general"
-    private var backbone: String = "yamnet"
+    private var backbone: String = "ced_tiny"
     private var contextAware: Boolean = true
     private val mediumConfidenceFloor: Float = 0.60f
 
     // Callback for MainActivity when bound
     interface Listener {
+        fun onEngineReady() {}
         fun onInferenceResult(result: InferenceResult, frameSamples: FloatArray)
         fun onError(code: String, message: String)
     }
@@ -113,6 +115,8 @@ class SoundMonitoringService : Service() {
     
     fun getRuntimeEngine(): RuntimeEngine? = runtimeEngine
 
+    fun getActiveBackbone(): String = backbone
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
@@ -140,6 +144,7 @@ class SoundMonitoringService : Service() {
             backbone = prefs.getString("backbone", "yamnet") ?: "yamnet"
             activeMode = prefs.getString("mode", "general") ?: "general"
             val modelPath = prefs.getString("modelPath", "") ?: ""
+            val adapterModelPath = prefs.getString("adapterModelPath", "") ?: ""
             val classLabelsPath = prefs.getString("classLabelsPath", "") ?: ""
             val preprocessingConfigPath = prefs.getString("preprocessingConfigPath", "") ?: ""
             val thresholdDefaultsPath = prefs.getString("thresholdDefaultsPath", "") ?: ""
@@ -149,6 +154,7 @@ class SoundMonitoringService : Service() {
                 val initError = initializeEngine(
                     backbone,
                     modelPath,
+                    adapterModelPath,
                     classLabelsPath,
                     preprocessingConfigPath,
                     thresholdDefaultsPath,
@@ -171,6 +177,7 @@ class SoundMonitoringService : Service() {
             val m = intent?.getStringExtra("mode") ?: "general"
             activeMode = m
             val modelPath = intent?.getStringExtra("modelPath") ?: ""
+            val adapterModelPath = intent?.getStringExtra("adapterModelPath") ?: ""
             val classLabelsPath = intent?.getStringExtra("classLabelsPath") ?: ""
             val preprocessingConfigPath = intent?.getStringExtra("preprocessingConfigPath") ?: ""
             val thresholdDefaultsPath = intent?.getStringExtra("thresholdDefaultsPath") ?: ""
@@ -181,6 +188,7 @@ class SoundMonitoringService : Service() {
                 putString("backbone", backbone)
                 putString("mode", activeMode)
                 putString("modelPath", modelPath)
+                putString("adapterModelPath", adapterModelPath)
                 putString("classLabelsPath", classLabelsPath)
                 putString("preprocessingConfigPath", preprocessingConfigPath)
                 putString("thresholdDefaultsPath", thresholdDefaultsPath)
@@ -192,6 +200,7 @@ class SoundMonitoringService : Service() {
             val initError = initializeEngine(
                 backbone,
                 modelPath,
+                adapterModelPath,
                 classLabelsPath,
                 preprocessingConfigPath,
                 thresholdDefaultsPath,
@@ -200,6 +209,9 @@ class SoundMonitoringService : Service() {
             if (initError == null) {
                 if (action == "START_MONITORING") {
                     startAudioCapture()
+                }
+                Handler(Looper.getMainLooper()).post {
+                    clientListener?.onEngineReady()
                 }
             } else {
                 clientListener?.onError("engine_init_failed", initError)
@@ -227,6 +239,7 @@ class SoundMonitoringService : Service() {
     private fun initializeEngine(
         backbone: String,
         modelPath: String,
+        adapterModelPath: String,
         classLabelsPath: String,
         preprocessingConfigPath: String,
         thresholdDefaultsPath: String,
@@ -244,26 +257,46 @@ class SoundMonitoringService : Service() {
             } else if (!modelFile.exists()) {
                 "missing_model"
             } else {
+                runCatching { activeExtractorCloseable?.close() }
+                activeExtractorCloseable = null
+
                 val artifacts = RuntimeArtifactLoader.fromFiles(
                     classFile,
                     preprocessingFile,
                     thresholdFile,
                     prototypeFile
                 )
-                val interpreter = LiteRtModelLoader.loadInterpreter(modelFile)
-                val activeBackbone = if (backbone.lowercase() == "yamnet") {
-                    RuntimeBackbone.YAMNET
-                } else {
-                    RuntimeBackbone.TINY_CNN
-                }
-                val extractor = if (activeBackbone == RuntimeBackbone.YAMNET) {
-                    LiteRtEmbeddingExtractor(interpreter, artifacts.preprocessing.yamnetEmbeddingDim)
-                } else {
-                    TinyCnnEmbeddingExtractor(
-                        interpreter,
-                        artifacts.preprocessing,
-                        artifacts.preprocessing.tinyCnnEmbeddingDim
-                    )
+                val normalizedBackbone = backbone.trim().lowercase()
+                val extractor: EmbeddingExtractor = when (normalizedBackbone) {
+                    "embeddinggemma2", "embeddinggemma-2", "embedding_gemma_2" -> {
+                        val adapterFile = File(adapterModelPath)
+                        if (adapterModelPath.isBlank() || !adapterFile.exists()) {
+                            return "missing_adapter_model"
+                        }
+                        val encoder = LiteRtModelLoader.loadSignatureInterpreter(modelFile, numThreads = 4)
+                        val adapter = LiteRtModelLoader.loadSignatureInterpreter(adapterFile, numThreads = 4)
+                        EmbeddingGemma2AudioExtractor(
+                            encoderInterpreter = encoder,
+                            adapterInterpreter = adapter,
+                            embeddingDim = artifacts.preprocessing.embeddingGemma2EmbeddingDim,
+                        ).also { activeExtractorCloseable = it }
+                    }
+                    "ced_tiny", "ced-tiny" -> {
+                        val interpreter = LiteRtModelLoader.loadInterpreter(modelFile)
+                        CedTinyEmbeddingExtractor(interpreter, artifacts.preprocessing.cedTinyEmbeddingDim)
+                    }
+                    "yamnet" -> {
+                        val interpreter = LiteRtModelLoader.loadInterpreter(modelFile)
+                        LiteRtEmbeddingExtractor(interpreter, artifacts.preprocessing.yamnetEmbeddingDim)
+                    }
+                    else -> {
+                        val interpreter = LiteRtModelLoader.loadInterpreter(modelFile)
+                        TinyCnnEmbeddingExtractor(
+                            interpreter,
+                            artifacts.preprocessing,
+                            artifacts.preprocessing.tinyCnnEmbeddingDim
+                        )
+                    }
                 }
                 runtimeEngine = LiteRtRuntimeFactory.createFromArtifacts(artifacts, extractor)
                 null
@@ -282,15 +315,8 @@ class SoundMonitoringService : Service() {
                 return
             }
             val bufferSizeInBytes = maxOf(minBufferSize, captureChunkSamples * 2)
-            val recorder = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRateHz,
-                channelConfig,
-                audioFormat,
-                bufferSizeInBytes
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
+            val recorder = createBestAudioRecord(bufferSizeInBytes)
+            if (recorder == null) {
                 clientListener?.onError("audio_record_init_failed", "Microphone is not available.")
                 return
             }
@@ -314,9 +340,56 @@ class SoundMonitoringService : Service() {
         }
     }
 
+    private fun createBestAudioRecord(bufferSizeInBytes: Int): AudioRecord? {
+        val isEmulator =
+            Build.HARDWARE.contains("ranchu", ignoreCase = true) ||
+                Build.HARDWARE.contains("goldfish", ignoreCase = true) ||
+                Build.FINGERPRINT.contains("generic", ignoreCase = true)
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val unprocessedSupported =
+            !isEmulator &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                audioManager?.getProperty(android.media.AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+
+        val sources =
+            if (isEmulator) {
+                // QEMU ranchu HAL only wires host/virtual mic capture to AudioSource.MIC (pcmC0D0c)
+                listOf(MediaRecorder.AudioSource.MIC)
+            } else {
+                buildList {
+                    if (unprocessedSupported) {
+                        add(MediaRecorder.AudioSource.UNPROCESSED)
+                    }
+                    // VOICE_RECOGNITION mandates no noise-suppression and no AGC on physical devices (CDD 5.4)
+                    add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    add(MediaRecorder.AudioSource.MIC)
+                }
+            }
+        for (source in sources) {
+            try {
+                val candidate = AudioRecord(
+                    source,
+                    sampleRateHz,
+                    channelConfig,
+                    audioFormat,
+                    bufferSizeInBytes,
+                )
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    return candidate
+                }
+                candidate.release()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     private fun stopMonitoring() {
         synchronized(monitoringLock) {
             stopAudioCaptureLocked()
+            runCatching { activeExtractorCloseable?.close() }
+            activeExtractorCloseable = null
+            runtimeEngine = null
         }
         val prefs = getSharedPreferences("soundpulse", Context.MODE_PRIVATE)
         prefs.edit().putBoolean("monitoring_active", false).apply()
@@ -999,6 +1072,8 @@ class SoundMonitoringService : Service() {
 
     override fun onDestroy() {
         stopMonitoring()
+        runCatching { activeExtractorCloseable?.close() }
+        activeExtractorCloseable = null
         super.onDestroy()
     }
 }

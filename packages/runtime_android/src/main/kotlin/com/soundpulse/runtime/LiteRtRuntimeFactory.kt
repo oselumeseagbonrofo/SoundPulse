@@ -12,7 +12,12 @@ object LiteRtRuntimeFactory {
             preprocessing = artifacts.preprocessing,
             thresholds = artifacts.thresholds,
             embeddingExtractor = embeddingExtractor,
-            prototypeScorer = PrototypeScorer(artifacts.prototypes),
+            prototypeScorer =
+                PrototypeScorer(
+                    multiPrototypes = artifacts.prototypeStore.multiPrototypes,
+                    embeddingMean = artifacts.prototypeStore.embeddingMean,
+                    embeddingStd = artifacts.prototypeStore.embeddingStd,
+                ),
             policy = policy,
         )
     }

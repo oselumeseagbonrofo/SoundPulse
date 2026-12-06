@@ -107,6 +107,10 @@ def _build_embedding_metadata(preprocessing: dict[str, Any]) -> dict[str, Any]:
                 "embedding_dim": embedding_contract.get("yamnet_dim"),
                 "output_tensor": "embedding",
             },
+            "embeddinggemma2": {
+                "embedding_dim": embedding_contract.get("embeddinggemma2_dim"),
+                "output_tensor": "embedding",
+            },
         },
     }
 

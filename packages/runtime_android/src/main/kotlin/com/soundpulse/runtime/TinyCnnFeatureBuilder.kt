@@ -5,6 +5,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.ln
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -24,8 +25,22 @@ class TinyCnnFeatureBuilder(
     private val fftBinCount = stft.nFft / 2 + 1
     private val hannWindow = buildCenteredHannWindow()
     private val melFilterBank = buildMelFilterBank()
-    private val cosTable = Array(fftBinCount) { DoubleArray(stft.nFft) }
-    private val sinTable = Array(fftBinCount) { DoubleArray(stft.nFft) }
+    private val isPowerOfTwoFft = stft.nFft > 0 && (stft.nFft and (stft.nFft - 1)) == 0
+    private val bitReverse: IntArray =
+        if (isPowerOfTwoFft) {
+            val bits = Integer.numberOfTrailingZeros(stft.nFft)
+            IntArray(stft.nFft) { idx ->
+                var rev = 0
+                var x = idx
+                for (b in 0 until bits) {
+                    rev = (rev shl 1) or (x and 1)
+                    x = x ushr 1
+                }
+                rev
+            }
+        } else {
+            IntArray(0)
+        }
 
     init {
         require(config.channels == 1) { "TinyCNN preprocessing expects mono audio" }
@@ -35,14 +50,6 @@ class TinyCnnFeatureBuilder(
         require(config.windowSamples >= stft.nFft) { "window_samples must be >= n_fft" }
         require(mel.nMels > 0 && mel.fMaxHz > mel.fMinHz) { "Invalid mel configuration" }
         require(mel.power > 0f) { "mel power must be positive" }
-
-        for (bin in 0 until fftBinCount) {
-            for (sample in 0 until stft.nFft) {
-                val phase = 2.0 * PI * bin.toDouble() * sample.toDouble() / stft.nFft.toDouble()
-                cosTable[bin][sample] = cos(phase)
-                sinTable[bin][sample] = sin(phase)
-            }
-        }
     }
 
     fun buildImageTensor(windowPcmFloat32: FloatArray): Array<Array<Array<FloatArray>>> {
@@ -86,31 +93,62 @@ class TinyCnnFeatureBuilder(
 
     private fun waveformToLogMel(window: FloatArray): Array<FloatArray> {
         val spectrogram = Array(fftBinCount) { FloatArray(frameCount) }
+        val realBuf = DoubleArray(stft.nFft)
+        val imagBuf = DoubleArray(stft.nFft)
+        val isSquarePower = kotlin.math.abs(mel.power - 2f) < 1e-5f
+
         for (frameIndex in 0 until frameCount) {
             val frameStart = frameIndex * stft.hopLength
-            for (bin in 0 until fftBinCount) {
-                var real = 0.0
-                var imag = 0.0
+            if (isPowerOfTwoFft) {
                 for (sample in 0 until stft.nFft) {
-                    val value = window[frameStart + sample].toDouble() * hannWindow[sample]
-                    real += value * cosTable[bin][sample]
-                    imag -= value * sinTable[bin][sample]
+                    realBuf[sample] = window[frameStart + sample].toDouble() * hannWindow[sample]
+                    imagBuf[sample] = 0.0
                 }
-                val magnitude = sqrt(real * real + imag * imag)
-                spectrogram[bin][frameIndex] = magnitude.pow(mel.power.toDouble()).toFloat()
+                fftInPlace(realBuf, imagBuf)
+                for (bin in 0 until fftBinCount) {
+                    val magSq = realBuf[bin] * realBuf[bin] + imagBuf[bin] * imagBuf[bin]
+                    spectrogram[bin][frameIndex] =
+                        if (isSquarePower) magSq.toFloat() else sqrt(magSq).pow(mel.power.toDouble()).toFloat()
+                }
+            } else {
+                for (bin in 0 until fftBinCount) {
+                    var real = 0.0
+                    var imag = 0.0
+                    for (sample in 0 until stft.nFft) {
+                        val value = window[frameStart + sample].toDouble() * hannWindow[sample]
+                        val phase = 2.0 * PI * bin.toDouble() * sample.toDouble() / stft.nFft.toDouble()
+                        real += value * cos(phase)
+                        imag -= value * sin(phase)
+                    }
+                    val magnitude = sqrt(real * real + imag * imag)
+                    spectrogram[bin][frameIndex] = magnitude.pow(mel.power.toDouble()).toFloat()
+                }
             }
         }
 
-        val logMel = Array(mel.nMels) { FloatArray(frameCount) }
+        val amin = 1e-10
+        var maxEnergy = amin
+        val melEnergies = Array(mel.nMels) { DoubleArray(frameCount) }
         for (melIndex in 0 until mel.nMels) {
             for (frameIndex in 0 until frameCount) {
                 var energy = 0.0
                 for (bin in 0 until fftBinCount) {
                     energy += melFilterBank[melIndex][bin] * spectrogram[bin][frameIndex]
                 }
-                val logged = ln(energy + mel.logOffset.toDouble()).toFloat()
+                melEnergies[melIndex][frameIndex] = energy
+                if (energy > maxEnergy) {
+                    maxEnergy = energy
+                }
+            }
+        }
+
+        val refDb = 10.0 * log10(maxEnergy)
+        val logMel = Array(mel.nMels) { FloatArray(frameCount) }
+        for (melIndex in 0 until mel.nMels) {
+            for (frameIndex in 0 until frameCount) {
+                val db = (10.0 * log10(max(melEnergies[melIndex][frameIndex], amin)) - refDb).toFloat()
                 logMel[melIndex][frameIndex] =
-                    logged.coerceIn(normalization.clipMinDb, normalization.clipMaxDb)
+                    db.coerceIn(normalization.clipMinDb, normalization.clipMaxDb)
             }
         }
         return logMel
@@ -123,6 +161,49 @@ class TinyCnnFeatureBuilder(
             padded[leftPad + index] = 0.5 - 0.5 * cos(2.0 * PI * index.toDouble() / stft.winLength.toDouble())
         }
         return padded
+    }
+
+    private fun fftInPlace(real: DoubleArray, imag: DoubleArray) {
+        val n = stft.nFft
+        for (i in 0 until n) {
+            val j = bitReverse[i]
+            if (i < j) {
+                val tr = real[i]
+                real[i] = real[j]
+                real[j] = tr
+                val ti = imag[i]
+                imag[i] = imag[j]
+                imag[j] = ti
+            }
+        }
+
+        var len = 2
+        while (len <= n) {
+            val half = len ushr 1
+            val angleStep = -2.0 * PI / len.toDouble()
+            val wStepReal = cos(angleStep)
+            val wStepImag = sin(angleStep)
+            var start = 0
+            while (start < n) {
+                var wReal = 1.0
+                var wImag = 0.0
+                for (k in 0 until half) {
+                    val evenIdx = start + k
+                    val oddIdx = evenIdx + half
+                    val tReal = wReal * real[oddIdx] - wImag * imag[oddIdx]
+                    val tImag = wReal * imag[oddIdx] + wImag * real[oddIdx]
+                    real[oddIdx] = real[evenIdx] - tReal
+                    imag[oddIdx] = imag[evenIdx] - tImag
+                    real[evenIdx] += tReal
+                    imag[evenIdx] += tImag
+                    val nextWReal = wReal * wStepReal - wImag * wStepImag
+                    wImag = wReal * wStepImag + wImag * wStepReal
+                    wReal = nextWReal
+                }
+                start += len
+            }
+            len = len shl 1
+        }
     }
 
     private fun buildMelFilterBank(): Array<FloatArray> {

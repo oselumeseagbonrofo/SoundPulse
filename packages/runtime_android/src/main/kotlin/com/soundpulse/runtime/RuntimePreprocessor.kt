@@ -1,5 +1,6 @@
 package com.soundpulse.runtime
 
+import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -24,6 +25,43 @@ class RuntimePreprocessor(
         return (20.0 * ln(max(rms, 1e-8)) / ln(10.0)).toFloat()
     }
 
+    fun normalizeGainBounded(
+        windowPcmFloat32: FloatArray,
+        targetRms: Float = 0.10f,
+        maxGain: Float = 16.0f,
+        peakLimit: Float = 0.95f,
+    ): FloatArray {
+        if (windowPcmFloat32.isEmpty()) {
+            return windowPcmFloat32
+        }
+
+        var sumSquares = 0.0
+        var peak = 0f
+        for (sample in windowPcmFloat32) {
+            val absSample = abs(sample)
+            if (absSample > peak) {
+                peak = absSample
+            }
+            sumSquares += sample.toDouble() * sample.toDouble()
+        }
+        val rms = sqrt(sumSquares / windowPcmFloat32.size.toDouble()).toFloat()
+        if (rms < 1e-6f || peak < 1e-6f) {
+            return windowPcmFloat32
+        }
+
+        var gain = (targetRms / rms).coerceIn(1.0f, maxGain)
+        if (peak * gain > peakLimit) {
+            gain = (peakLimit / peak).coerceAtLeast(1.0f)
+        }
+        if (gain <= 1.001f) {
+            return windowPcmFloat32
+        }
+
+        return FloatArray(windowPcmFloat32.size) { index ->
+            (windowPcmFloat32[index] * gain).coerceIn(-1.0f, 1.0f)
+        }
+    }
+
     private fun fitToWindow(input: FloatArray, targetSize: Int): FloatArray {
         if (input.size == targetSize) {
             return input.copyOf()
@@ -36,5 +74,4 @@ class RuntimePreprocessor(
         }
         return output
     }
-
 }

@@ -120,7 +120,7 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
 
     try {
       storedMode = await _storageService.readMode();
-      storedBackbone = AppConfig.activeBackbone;
+      storedBackbone = await _storageService.readBackbone();
       storedPersonalisationLevel = await _storageService.readPersonalisationLevel();
       storedContextAware = await _storageService.readContextAware();
       storedSounds = await _storageService.readRecordedSounds();
@@ -532,6 +532,33 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
     });
   }
 
+  Future<void> _onBackboneChanged(String nextBackbone) async {
+    if (nextBackbone == _backbone) {
+      return;
+    }
+    final bool wasMonitoring = _monitoring;
+    await _storageService.saveBackbone(nextBackbone);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _backbone = nextBackbone;
+      _runtimeReadyBackbone = null;
+    });
+    if (wasMonitoring) {
+      try {
+        await _runtimeBridge.startMonitoring(mode: _mode, backbone: nextBackbone);
+        _runtimeReadyBackbone = nextBackbone;
+        await _applyPersonalizedPrototypes();
+        _eventsSub ??= _runtimeBridge.streamEvents().listen((InferenceEvent event) {
+          unawaited(_onEvent(event));
+        });
+      } catch (e) {
+        _showErrorSnackBar("Failed to switch ML engine: $e");
+      }
+    }
+  }
+
 
 
   Future<void> _setContextAware(bool enabled) async {
@@ -718,6 +745,12 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
     return _l2Normalize(centroid);
   }
 
+  bool _sampleMatchesActiveBackbone(CustomSoundSample sample) {
+    final String sampleBackbone =
+        (sample.audit["backbone"] as String?)?.trim().toLowerCase() ?? "yamnet";
+    return sampleBackbone == _backbone.trim().toLowerCase();
+  }
+
   Future<void> _applyPersonalizedPrototypes() async {
     final List<String> classSlugs = _soundOptions.map((opt) => opt.slug).toList();
 
@@ -738,7 +771,9 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
     for (final String slug in classSlugs) {
       final List<List<double>> embeddings = _recordedSounds
           .where((CustomSoundSample sample) =>
-              sample.classSlug == slug && sample.embedding.isNotEmpty)
+              sample.classSlug == slug &&
+              sample.embedding.isNotEmpty &&
+              _sampleMatchesActiveBackbone(sample))
           .map((CustomSoundSample sample) => sample.embedding)
           .toList(growable: false);
 
@@ -764,7 +799,9 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
   ) async {
     final List<List<double>> embeddings = sounds
         .where((CustomSoundSample sample) =>
-            sample.classSlug == classSlug && sample.embedding.isNotEmpty)
+            sample.classSlug == classSlug &&
+            sample.embedding.isNotEmpty &&
+            _sampleMatchesActiveBackbone(sample))
         .map((CustomSoundSample sample) => sample.embedding)
         .toList(growable: false);
     final Map<String, List<double>> centroids = Map<String, List<double>>.from(
@@ -1184,8 +1221,10 @@ class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
                 ),
                 MonitorSettingsTab(
                   activeMode: _mode,
+                  selectedBackbone: _backbone,
                   contextAware: _contextAware,
                   onModeChanged: _changeMode,
+                  onBackboneChanged: _onBackboneChanged,
                   onContextAwareChanged: _setContextAware,
                   onBack: () => setState(() => _tabIndex = _previousTabIndex),
                 ),

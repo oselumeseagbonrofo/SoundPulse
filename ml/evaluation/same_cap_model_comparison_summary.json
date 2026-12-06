@@ -170,6 +170,39 @@
     },
     "predictions_path": "ml\\evaluation\\ced_tiny_same_cap_predictions.csv"
   },
+  "embeddinggemma2": {
+    "model_name": "embeddinggemma2",
+    "display_name": "EmbeddingGemma 2 (Audio)",
+    "protocol": "shared_prototype_eval_same_cap",
+    "shared_caps": {
+      "train": 128,
+      "validation": 64,
+      "test": 64
+    },
+    "test_support": 510,
+    "aggregate_metrics": {
+      "accuracy": 0.6157,
+      "macro_precision": 0.6309,
+      "macro_recall": 0.646,
+      "macro_f1": 0.6104,
+      "weighted_precision": 0.6559,
+      "weighted_recall": 0.6157,
+      "weighted_f1": 0.6114
+    },
+    "per_class_recall": {
+      "fire_alarm": 0.5818,
+      "clock_alarm": 0.875,
+      "door_knock": 0.7812,
+      "doorbell": 0.5882,
+      "crying_baby": 0.7692,
+      "water_running": 0.8281,
+      "dog_barking": 0.3906,
+      "door_wood_creaking": 0.3438,
+      "speech": 0.4688,
+      "background": 0.8333
+    },
+    "predictions_path": "ml\\evaluation\\embeddinggemma2_same_cap_predictions.csv"
+  },
   "ranking_by_macro_f1": [
     {
       "rank": 1,
@@ -201,6 +234,13 @@
     },
     {
       "rank": 5,
+      "model_name": "embeddinggemma2",
+      "display_name": "EmbeddingGemma 2 (Audio)",
+      "macro_f1": 0.6104,
+      "accuracy": 0.6157
+    },
+    {
+      "rank": 6,
       "model_name": "efficientat_mn10",
       "display_name": "EfficientAT (mn10)",
       "macro_f1": 0.4898,

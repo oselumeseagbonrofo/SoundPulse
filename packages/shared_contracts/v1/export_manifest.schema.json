@@ -31,7 +31,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "enum": ["tiny_cnn", "yamnet"]
+            "enum": ["tiny_cnn", "yamnet", "embeddinggemma2"]
           },
           "model_path": {
             "type": "string"

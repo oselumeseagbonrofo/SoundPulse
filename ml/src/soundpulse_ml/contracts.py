@@ -61,6 +61,10 @@ def _validate_bundle(bundle: ContractBundle) -> None:
         raise ValueError("Tiny CNN embedding dimension contract must be 1024")
     if embedding_contract.get("yamnet_dim") != 1024:
         raise ValueError("YAMNet embedding dimension contract must be 1024")
+    if embedding_contract.get("embeddinggemma2_dim") != 512:
+        raise ValueError("EmbeddingGemma 2 embedding dimension contract must be 512")
+    if embedding_contract.get("ced_tiny_dim", 192) != 192:
+        raise ValueError("CED-Tiny embedding dimension contract must be 192")
 
     modes = bundle.threshold_defaults.get("modes", {})
     required_modes = {"general", "focus", "sleep"}
@@ -76,7 +80,8 @@ def summarize_contracts() -> str:
         f"classes={','.join(bundle.class_slugs)}\n"
         f"sample_rate_hz={sample_rate}\n"
         f"tiny_cnn_dim={bundle.preprocessing['embedding_contract']['tiny_cnn_dim']}\n"
-        f"yamnet_dim={bundle.preprocessing['embedding_contract']['yamnet_dim']}"
+        f"yamnet_dim={bundle.preprocessing['embedding_contract']['yamnet_dim']}\n"
+        f"embeddinggemma2_dim={bundle.preprocessing['embedding_contract']['embeddinggemma2_dim']}"
     )
 
 

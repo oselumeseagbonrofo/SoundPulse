@@ -28,6 +28,8 @@
   },
   "embedding_contract": {
     "tiny_cnn_dim": 1024,
-    "yamnet_dim": 1024
+    "yamnet_dim": 1024,
+    "embeddinggemma2_dim": 512,
+    "ced_tiny_dim": 192
   }
 }

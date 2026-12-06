@@ -35,6 +35,10 @@ android {
         versionName = flutter.versionName
     }
 
+    androidResources {
+        noCompress += listOf("tflite")
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
@@ -51,6 +55,5 @@ flutter {
 }
 
 dependencies {
-    implementation("org.tensorflow:tensorflow-lite:2.14.0")
-    implementation("org.tensorflow:tensorflow-lite-select-tf-ops:2.14.0")
+    runtimeOnly("com.google.ai.edge.litert:litert:2.4.1")
 }

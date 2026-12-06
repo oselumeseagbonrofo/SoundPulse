@@ -11,15 +11,19 @@ class MonitorSettingsTab extends StatefulWidget {
   const MonitorSettingsTab({
     super.key,
     required this.activeMode,
+    required this.selectedBackbone,
     required this.contextAware,
     required this.onModeChanged,
+    required this.onBackboneChanged,
     required this.onContextAwareChanged,
     required this.onBack,
   });
 
   final String activeMode;
+  final String selectedBackbone;
   final bool contextAware;
   final Future<void> Function(String mode) onModeChanged;
+  final Future<void> Function(String backbone) onBackboneChanged;
   final Future<void> Function(bool enabled) onContextAwareChanged;
   final VoidCallback onBack;
 
@@ -256,6 +260,33 @@ class _MonitorSettingsTabState extends State<MonitorSettingsTab> {
     await _loadConfigs();
   }
 
+  final List<Map<String, String>> _backboneOptions = const <Map<String, String>>[
+    <String, String>{"slug": "ced_tiny", "label": "CED-Tiny (Default)"},
+    <String, String>{"slug": "yamnet", "label": "YAMNet (1024-d)"},
+    <String, String>{"slug": "tiny_cnn", "label": "TinyCNN (1024-d)"},
+    <String, String>{"slug": "embeddinggemma2", "label": "EmbeddingGemma 2 (512-d Audio)"},
+  ];
+
+  Widget _buildBackboneChip(String backboneSlug, String label) {
+    final bool active = widget.selectedBackbone == backboneSlug;
+    return GestureDetector(
+      onTap: () => widget.onBackboneChanged(backboneSlug),
+      child: Container(
+        margin: const EdgeInsets.only(right: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: active ? monitorPressed(radius: 20) : monitorRaised(radius: 20),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? monitorPrimary : monitorOnSurfaceVariant,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+            fontSize: 12,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildModeChip(String modeSlug, String label) {
     final bool active = widget.activeMode == modeSlug;
     return GestureDetector(
@@ -402,7 +433,43 @@ class _MonitorSettingsTabState extends State<MonitorSettingsTab> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  // 1. Context Mode Routing Neumorphic Card
+                  // 1. Embedding Backbone Selector Card (pinned at top for immediate visibility)
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: monitorRaised(radius: 20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        const Text(
+                          "Embedding Backbone",
+                          style: TextStyle(
+                            color: monitorOnSurface,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        const Text(
+                          "Switch the offline LiteRT audio model used for sound detection and custom sound matching.",
+                          style: TextStyle(
+                            color: monitorOnSurfaceVariant,
+                            fontSize: 11,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: _backboneOptions.map((item) {
+                            return _buildBackboneChip(item["slug"]!, item["label"]!);
+                          }).toList(),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+
+                  // 2. Context Mode Routing Neumorphic Card
                   Container(
                     padding: const EdgeInsets.all(16),
                     decoration: monitorRaised(radius: 20),

@@ -23,10 +23,13 @@ import androidx.core.content.ContextCompat
 import com.soundpulse.runtime.*
 import android.os.Bundle
 import android.view.WindowManager
+import io.flutter.FlutterInjector
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
@@ -45,6 +48,23 @@ class MainActivity : FlutterActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var pendingStartResult: MethodChannel.Result? = null
     private var pendingInitResult: MethodChannel.Result? = null
+    private var pendingBackbone: String? = null
+
+    private fun completePendingSuccess() {
+        pendingStartResult?.success(null)
+        pendingInitResult?.success(null)
+        pendingStartResult = null
+        pendingInitResult = null
+        pendingBackbone = null
+    }
+
+    private fun completePendingError(code: String, message: String) {
+        pendingStartResult?.error(code, message, null)
+        pendingInitResult?.error(code, message, null)
+        pendingStartResult = null
+        pendingInitResult = null
+        pendingBackbone = null
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -53,27 +73,26 @@ class MainActivity : FlutterActivity() {
             soundService = s
             isServiceBound = true
 
-            // Set the listener to receive results
+            // Set the listener to receive results and lifecycle events
             s?.registerListener(object : SoundMonitoringService.Listener {
+                override fun onEngineReady() {
+                    completePendingSuccess()
+                }
                 override fun onInferenceResult(result: InferenceResult, frameSamples: FloatArray) {
                     dispatchResults(listOf(result), frameSamples)
                 }
                 override fun onError(code: String, message: String) {
+                    completePendingError(code, message)
                     dispatchMonitoringError(code, message)
                 }
             })
 
-            // Complete any pending start or initialization results once engine is ready
+            // Complete immediately only if the requested backbone engine is already ready
             val engine = s?.getRuntimeEngine()
-            if (engine != null) {
-                pendingStartResult?.success(null)
-                pendingInitResult?.success(null)
-            } else {
-                pendingStartResult?.error("runtime_not_initialized", "Engine failed to initialize.", null)
-                pendingInitResult?.error("runtime_not_initialized", "Engine failed to initialize.", null)
+            val expected = pendingBackbone
+            if (engine != null && (expected == null || s.getActiveBackbone() == expected)) {
+                completePendingSuccess()
             }
-            pendingStartResult = null
-            pendingInitResult = null
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -159,8 +178,9 @@ class MainActivity : FlutterActivity() {
 
                     "startMonitoring" -> {
                         val activeModeStr = call.argument<String>("mode") ?: "general"
-                        val backbone = call.argument<String>("backbone") ?: "yamnet"
+                        val backbone = call.argument<String>("backbone") ?: "ced_tiny"
                         val modelPath = call.argument<String>("modelPath")
+                        val adapterModelPath = call.argument<String>("adapterModelPath")
                         val classLabelsPath = call.argument<String>("classLabelsPath")
                         val preprocessingConfigPath = call.argument<String>("preprocessingConfigPath")
                         val thresholdDefaultsPath = call.argument<String>("thresholdDefaultsPath")
@@ -169,6 +189,7 @@ class MainActivity : FlutterActivity() {
                         startMonitoring(
                             backbone,
                             modelPath,
+                            adapterModelPath,
                             classLabelsPath,
                             preprocessingConfigPath,
                             thresholdDefaultsPath,
@@ -179,8 +200,9 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "initializeRuntime" -> {
-                        val backbone = call.argument<String>("backbone") ?: "yamnet"
+                        val backbone = call.argument<String>("backbone") ?: "ced_tiny"
                         val modelPath = call.argument<String>("modelPath")
+                        val adapterModelPath = call.argument<String>("adapterModelPath")
                         val classLabelsPath = call.argument<String>("classLabelsPath")
                         val preprocessingConfigPath = call.argument<String>("preprocessingConfigPath")
                         val thresholdDefaultsPath = call.argument<String>("thresholdDefaultsPath")
@@ -189,6 +211,7 @@ class MainActivity : FlutterActivity() {
                         initializeRuntime(
                             backbone,
                             modelPath,
+                            adapterModelPath,
                             classLabelsPath,
                             preprocessingConfigPath,
                             thresholdDefaultsPath,
@@ -343,7 +366,15 @@ class MainActivity : FlutterActivity() {
                         result.success(getBatteryLevel())
                     }
 
-
+                    "copyAssetToFile" -> {
+                        val assetPath = call.argument<String>("assetPath")
+                        val fileName = call.argument<String>("fileName")
+                        if (assetPath.isNullOrBlank() || fileName.isNullOrBlank()) {
+                            result.error("invalid_arguments", "assetPath and fileName are required.", null)
+                        } else {
+                            copyAssetToFileAsync(assetPath, fileName, result)
+                        }
+                    }
 
                     else -> result.notImplemented()
                 }
@@ -373,9 +404,65 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    private fun copyAssetToFileAsync(
+        assetPath: String,
+        fileName: String,
+        result: MethodChannel.Result,
+    ) {
+        Thread {
+            try {
+                val outDir = File(filesDir, "soundpulse_runtime")
+                if (!outDir.exists()) {
+                    outDir.mkdirs()
+                }
+                val outFile = File(outDir, fileName)
+                val lookupKey = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset(assetPath)
+                val expectedLength = try {
+                    assets.openFd(lookupKey).use { fd -> fd.length }
+                } catch (_: Exception) {
+                    -1L
+                }
+                val appUpdateTime = try {
+                    packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+                } catch (_: Exception) {
+                    Long.MAX_VALUE
+                }
+                val isCurrentCopy =
+                    outFile.exists() &&
+                        outFile.lastModified() >= appUpdateTime &&
+                        expectedLength > 0 &&
+                        outFile.length() == expectedLength
+                if (!isCurrentCopy) {
+                    val tmpFile = File(outDir, "$fileName.tmp")
+                    assets.open(lookupKey).use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                            }
+                            output.fd.sync()
+                        }
+                    }
+                    if (!tmpFile.renameTo(outFile)) {
+                        tmpFile.copyTo(outFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+                mainHandler.post { result.success(outFile.absolutePath) }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    result.error("asset_copy_failed", e.message ?: "Failed to copy asset $assetPath", null)
+                }
+            }
+        }.start()
+    }
+
     private fun startMonitoring(
         backbone: String,
         modelPath: String?,
+        adapterModelPath: String?,
         classLabelsPath: String?,
         preprocessingConfigPath: String?,
         thresholdDefaultsPath: String?,
@@ -399,18 +486,22 @@ class MainActivity : FlutterActivity() {
         }
 
         val s = soundService
-        if (s != null && s.getRuntimeEngine() != null) {
+        if (s != null && s.getRuntimeEngine() != null && s.getActiveBackbone() == backbone) {
             result.success(null)
             return
         }
 
         pendingStartResult = result
+        pendingBackbone = backbone
 
         val intent = Intent(this, SoundMonitoringService::class.java).apply {
             action = "START_MONITORING"
             putExtra("backbone", backbone)
             putExtra("mode", mode)
             putExtra("modelPath", modelPath)
+            if (adapterModelPath != null) {
+                putExtra("adapterModelPath", adapterModelPath)
+            }
             putExtra("classLabelsPath", classLabelsPath)
             putExtra("preprocessingConfigPath", preprocessingConfigPath)
             putExtra("thresholdDefaultsPath", thresholdDefaultsPath)
@@ -433,6 +524,7 @@ class MainActivity : FlutterActivity() {
     private fun initializeRuntime(
         backbone: String,
         modelPath: String?,
+        adapterModelPath: String?,
         classLabelsPath: String?,
         preprocessingConfigPath: String?,
         thresholdDefaultsPath: String?,
@@ -446,17 +538,21 @@ class MainActivity : FlutterActivity() {
         }
 
         val s = soundService
-        if (s != null && s.getRuntimeEngine() != null) {
+        if (s != null && s.getRuntimeEngine() != null && s.getActiveBackbone() == backbone) {
             result.success(null)
             return
         }
 
         pendingInitResult = result
+        pendingBackbone = backbone
 
         val intent = Intent(this, SoundMonitoringService::class.java).apply {
             action = "INITIALIZE_RUNTIME"
             putExtra("backbone", backbone)
             putExtra("modelPath", modelPath)
+            if (adapterModelPath != null) {
+                putExtra("adapterModelPath", adapterModelPath)
+            }
             putExtra("classLabelsPath", classLabelsPath)
             putExtra("preprocessingConfigPath", preprocessingConfigPath)
             putExtra("thresholdDefaultsPath", thresholdDefaultsPath)

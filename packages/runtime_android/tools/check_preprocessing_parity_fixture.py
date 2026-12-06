@@ -29,6 +29,7 @@ def main() -> None:
     expected = fixture["expected_embedding_dims"]
     assert_equal(contract["embedding_contract"]["tiny_cnn_dim"], expected["tiny_cnn_dim"], "tiny_cnn_dim")
     assert_equal(contract["embedding_contract"]["yamnet_dim"], expected["yamnet_dim"], "yamnet_dim")
+    assert_equal(contract["embedding_contract"]["embeddinggemma2_dim"], expected["embeddinggemma2_dim"], "embeddinggemma2_dim")
 
     print("PASS: preprocessing parity fixture matches shared contract")
 

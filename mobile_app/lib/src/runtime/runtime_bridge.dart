@@ -23,6 +23,21 @@ class RuntimeBridge {
 
   Future<String> _copyAssetToLocalFile(
       String assetPath, String localFileName) async {
+    try {
+      final String? nativePath = await _methods.invokeMethod<String>(
+        "copyAssetToFile",
+        <String, dynamic>{
+          "assetPath": assetPath,
+          "fileName": localFileName,
+        },
+      );
+      if (nativePath != null && nativePath.isNotEmpty) {
+        return nativePath;
+      }
+    } on MissingPluginException {
+      // Fall back to Flutter rootBundle copy in headless/test environments.
+    }
+
     final directory = await getApplicationDocumentsDirectory();
     final localFile = File("${directory.path}/$localFileName");
     final data = await rootBundle.load(assetPath);
@@ -41,30 +56,61 @@ class RuntimeBridge {
       "assets/config/preprocessing_config.json",
       "preprocessing_config.json",
     );
+    final String normalizedBackbone = backbone.trim().toLowerCase();
     final String thresholdDefaultsPath = await _copyAssetToLocalFile(
-      "assets/models/$backbone/threshold_defaults.json",
-      "threshold_defaults_$backbone.json",
+      "assets/models/$normalizedBackbone/threshold_defaults.json",
+      "threshold_defaults_$normalizedBackbone.json",
     );
 
+    if (normalizedBackbone == "embeddinggemma2") {
+      final String modelPath = await _copyAssetToLocalFile(
+        "assets/models/embeddinggemma2/audio_encoder.tflite",
+        "embeddinggemma2_audio_encoder.tflite",
+      );
+      final String adapterModelPath = await _copyAssetToLocalFile(
+        "assets/models/embeddinggemma2/audio_adapter.tflite",
+        "embeddinggemma2_audio_adapter.tflite",
+      );
+      final String prototypeStorePath = await _copyAssetToLocalFile(
+        "assets/models/embeddinggemma2/prototype_store.json",
+        "prototype_store_embeddinggemma2.json",
+      );
+      return <String, dynamic>{
+        "backbone": "embeddinggemma2",
+        "modelPath": modelPath,
+        "adapterModelPath": adapterModelPath,
+        "classLabelsPath": classLabelsPath,
+        "preprocessingConfigPath": preprocessingConfigPath,
+        "thresholdDefaultsPath": thresholdDefaultsPath,
+        "prototypeStorePath": prototypeStorePath,
+      };
+    }
+
     // 2. Copy backbone-specific files to local files
-    final String modelAsset = backbone == "tiny_cnn"
-        ? "assets/models/tiny_cnn/tinycnn_embedding.tflite"
-        : "assets/models/yamnet/yamnet_embedding.tflite";
-    final String protoAsset = backbone == "tiny_cnn"
-        ? "assets/models/tiny_cnn/prototype_store.json"
-        : "assets/models/yamnet/prototype_store.json";
+    final String modelAsset;
+    final String protoAsset;
+    if (normalizedBackbone == "ced_tiny" || normalizedBackbone == "ced-tiny") {
+      modelAsset = "assets/models/ced_tiny/ced_tiny_embedding.tflite";
+      protoAsset = "assets/models/ced_tiny/prototype_store.json";
+    } else if (normalizedBackbone == "tiny_cnn") {
+      modelAsset = "assets/models/tiny_cnn/tinycnn_embedding.tflite";
+      protoAsset = "assets/models/tiny_cnn/prototype_store.json";
+    } else {
+      modelAsset = "assets/models/yamnet/yamnet_embedding.tflite";
+      protoAsset = "assets/models/yamnet/prototype_store.json";
+    }
 
     final String modelPath = await _copyAssetToLocalFile(
       modelAsset,
-      "${backbone}_embedding.tflite",
+      "${normalizedBackbone}_embedding.tflite",
     );
     final String prototypeStorePath = await _copyAssetToLocalFile(
       protoAsset,
-      "prototype_store_$backbone.json",
+      "prototype_store_$normalizedBackbone.json",
     );
 
     return <String, dynamic>{
-      "backbone": backbone,
+      "backbone": normalizedBackbone,
       "modelPath": modelPath,
       "classLabelsPath": classLabelsPath,
       "preprocessingConfigPath": preprocessingConfigPath,

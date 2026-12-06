@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
+import os
+import queue
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import librosa
 import numpy as np
@@ -21,11 +29,15 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from soundpulse_ml.backbones import (
+    EMBEDDING_GEMMA_2_EMBEDDING_DIM,
+    EMBEDDING_GEMMA_2_LITERT_DIR,
     extract_ced_tiny_embedding,
     extract_efficientat_mn10_embedding,
+    extract_embeddinggemma2_audio_embedding,
     extract_panns_mobilenetv1_embedding,
     load_ced_tiny_model,
     load_efficientat_mn10_model,
+    load_embeddinggemma2_audio_model,
     load_panns_mobilenetv1_model,
 )
 from soundpulse_ml.datasets import load_dataset_manifest, manifest_to_dataframe
@@ -41,12 +53,22 @@ COMMON_CAPS = {"train": 128, "validation": 64, "test": 64}
 IMAGE_SIZE = (96, 101)
 RANDOM_SEED = 42
 
+CANONICAL_MODEL_ORDER = [
+    "tinycnn",
+    "yamnet",
+    "efficientat_mn10",
+    "panns_mobilenetv1",
+    "ced_tiny",
+    "embeddinggemma2",
+]
+
 MODEL_DISPLAY_NAMES = {
     "tinycnn": "TinyCNN",
     "yamnet": "YAMNet",
     "efficientat_mn10": "EfficientAT (mn10)",
     "panns_mobilenetv1": "PANNs MobileNetV1",
     "ced_tiny": "CED-Tiny",
+    "embeddinggemma2": "EmbeddingGemma 2 (Audio)",
 }
 
 with (CONTRACTS_DIR / "class_labels.json").open("r", encoding="utf-8") as handle:
@@ -146,7 +168,32 @@ def _build_drivefs_cache_map() -> dict[str, str]:
     return filename_to_cache_path
 
 
-def load_capped_manifest_frame(manifest_path: Path, audio_dir: Path | None = None) -> pd.DataFrame:
+def _build_drivefs_id_map() -> dict[str, str]:
+    drivefs_root = Path.home() / "AppData" / "Local" / "Google" / "DriveFS"
+    if not drivefs_root.exists():
+        return {}
+    filename_to_id: dict[str, str] = {}
+    for db_path in drivefs_root.glob("*/metadata_sqlite_db"):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT local_title, id FROM items WHERE is_folder = 0 AND trashed = 0 AND local_title LIKE '%.wav'"
+            )
+            for title, gid in cursor.fetchall():
+                if title and gid:
+                    filename_to_id[str(title)] = str(gid)
+            conn.close()
+        except Exception:
+            continue
+    return filename_to_id
+
+
+def load_capped_manifest_frame(
+    manifest_path: Path,
+    audio_dir: Path | None = None,
+    splits: Sequence[str] | tuple[str, ...] = ("train", "test"),
+) -> pd.DataFrame:
     manifest = load_dataset_manifest(manifest_path)
     manifest_df = manifest_to_dataframe(manifest)
 
@@ -155,6 +202,7 @@ def load_capped_manifest_frame(manifest_path: Path, audio_dir: Path | None = Non
             lambda rel: str(remap_audio_path(rel, audio_dir))
         )
 
+    manifest_df["drive_file_id"] = ""
     existing_mask = manifest_df["audio_path"].map(lambda value: Path(value).exists())
     if not existing_mask.any():
         cache_map = _build_drivefs_cache_map()
@@ -164,6 +212,14 @@ def load_capped_manifest_frame(manifest_path: Path, audio_dir: Path | None = Non
             )
             existing_mask = manifest_df["audio_path"].map(lambda value: Path(value).exists())
 
+    if not existing_mask.all() and shutil.which("gdrive"):
+        id_map = _build_drivefs_id_map()
+        if id_map:
+            manifest_df["drive_file_id"] = manifest_df["relative_path"].map(
+                lambda rel: id_map.get(Path(rel).name, "")
+            )
+            existing_mask = existing_mask | (manifest_df["drive_file_id"] != "")
+
     manifest_df = manifest_df[existing_mask].reset_index(drop=True)
     if manifest_df.empty:
         raise FileNotFoundError(
@@ -171,7 +227,7 @@ def load_capped_manifest_frame(manifest_path: Path, audio_dir: Path | None = Non
             "Check that your external audio path contains the required datasets."
         )
     return pd.concat(
-        [cap_examples_per_class(manifest_df, split_name) for split_name in ["train", "test"]],
+        [cap_examples_per_class(manifest_df, split_name) for split_name in splits],
         ignore_index=True,
     )
 
@@ -360,25 +416,223 @@ def compute_metrics(true_labels: list[str], predicted_labels: list[str]) -> dict
     return metrics
 
 
+def _download_drive_audio_to_temp(drive_file_id: str, temp_dir: Path, clip_id: str) -> Path:
+    gdrive_bin = shutil.which("gdrive")
+    if not gdrive_bin:
+        raise FileNotFoundError("gdrive CLI not found on PATH")
+    out_path = temp_dir / f"{clip_id}.wav"
+    cmd = [gdrive_bin, "readonly", "download", drive_file_id, "--out", str(out_path)]
+    last_err = ""
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            last_err = "timed out after 45s"
+            out_path.unlink(missing_ok=True)
+            time.sleep(1.0 * (attempt + 1))
+            continue
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return out_path
+        last_err = proc.stderr.strip() or proc.stdout.strip()
+        time.sleep(1.0 * (attempt + 1))
+    raise RuntimeError(f"Failed to download Drive file {drive_file_id} for {clip_id}: {last_err}")
+
+
+def _save_embedding_cache(cache_path: Path, cached_embeddings: dict[str, np.ndarray]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_suffix(".tmp.npz")
+    np.savez_compressed(tmp_path, **cached_embeddings)
+    os.replace(tmp_path, cache_path)
+
+
+def extract_embeddings_for_records(
+    records: list[dict[str, Any]],
+    *,
+    name: str,
+    extractor: Callable[[str], np.ndarray] | None = None,
+    extractor_factory: Callable[[], Callable[[str], np.ndarray]] | None = None,
+    cache_path: Path | None = None,
+    num_workers: int = 1,
+    prefetch_workers: int = 4,
+    checkpoint_every: int = 50,
+) -> dict[str, np.ndarray]:
+    cached_embeddings: dict[str, np.ndarray] = {}
+    if cache_path is not None and cache_path.exists():
+        with np.load(cache_path) as data:
+            cached_embeddings = {key: np.asarray(data[key], dtype=np.float32) for key in data.files}
+        print(f"Loaded {len(cached_embeddings)} cached embeddings from {cache_path}", flush=True)
+
+    missing_rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in records:
+        cid = str(row["clip_id"])
+        if cid not in cached_embeddings and cid not in seen_ids:
+            seen_ids.add(cid)
+            missing_rows.append(row)
+
+    if not missing_rows:
+        return cached_embeddings
+
+    total_missing = len(missing_rows)
+    start_time = time.perf_counter()
+
+    def prepare_audio(row: dict[str, Any], tmp_dir: Path) -> tuple[str, str, Path | None]:
+        cid = str(row["clip_id"])
+        local_path = Path(row["audio_path"])
+        if local_path.exists():
+            return cid, str(local_path), None
+        drive_id = str(row.get("drive_file_id", "") or "")
+        if not drive_id:
+            raise FileNotFoundError(f"Missing audio file and drive_file_id for {cid}: {local_path}")
+        temp_file = _download_drive_audio_to_temp(drive_id, tmp_dir, cid)
+        return cid, str(temp_file), temp_file
+
+    if num_workers <= 1 and extractor is not None:
+        extracted_since_save = 0
+        with tempfile.TemporaryDirectory(prefix=f"sp_{name}_") as tmp_root:
+            tmp_dir = Path(tmp_root)
+            for idx, row in enumerate(missing_rows, start=1):
+                cid, audio_file, temp_file = prepare_audio(row, tmp_dir)
+                try:
+                    cached_embeddings[cid] = extractor(audio_file)
+                finally:
+                    if temp_file is not None and temp_file.exists():
+                        temp_file.unlink(missing_ok=True)
+                extracted_since_save += 1
+                if cache_path is not None and extracted_since_save >= checkpoint_every:
+                    _save_embedding_cache(cache_path, cached_embeddings)
+                    extracted_since_save = 0
+                    elapsed = max(time.perf_counter() - start_time, 1e-6)
+                    print(
+                        f"[{name}] Progress: {idx}/{total_missing} missing ({idx / elapsed:.2f} clips/s)",
+                        flush=True,
+                    )
+        if cache_path is not None and extracted_since_save > 0:
+            _save_embedding_cache(cache_path, cached_embeddings)
+        return cached_embeddings
+
+    factory = extractor_factory or (lambda: extractor)  # type: ignore[return-value]
+    cache_lock = threading.Lock()
+    init_lock = threading.Lock()
+    work_queue: queue.Queue[tuple[str, str, Path | None] | None] = queue.Queue(maxsize=12)
+    errors: list[BaseException] = []
+    progress = {"done": 0, "since_save": 0}
+
+    with tempfile.TemporaryDirectory(prefix=f"sp_{name}_") as tmp_root:
+        tmp_dir = Path(tmp_root)
+
+        def download_producer() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=prefetch_workers) as dl_pool:
+                    row_iter = iter(missing_rows)
+                    pending = set()
+                    max_inflight = max(prefetch_workers * 3, 12)
+                    while len(pending) < max_inflight:
+                        nxt = next(row_iter, None)
+                        if nxt is None:
+                            break
+                        pending.add(dl_pool.submit(prepare_audio, nxt, tmp_dir))
+                    while pending:
+                        done_set, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in done_set:
+                            work_queue.put(fut.result())
+                            nxt = next(row_iter, None)
+                            if nxt is not None:
+                                pending.add(dl_pool.submit(prepare_audio, nxt, tmp_dir))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                for _ in range(num_workers):
+                    work_queue.put(None)
+
+        def inference_worker() -> None:
+            with init_lock:
+                worker_extractor = factory()
+            assert worker_extractor is not None
+            while True:
+                item = work_queue.get()
+                if item is None:
+                    work_queue.task_done()
+                    break
+                cid, audio_file, temp_file = item
+                try:
+                    emb = worker_extractor(audio_file)
+                    with cache_lock:
+                        cached_embeddings[cid] = emb
+                        progress["done"] += 1
+                        progress["since_save"] += 1
+                        if cache_path is not None and progress["since_save"] >= checkpoint_every:
+                            _save_embedding_cache(cache_path, dict(cached_embeddings))
+                            progress["since_save"] = 0
+                            done = progress["done"]
+                            elapsed = max(time.perf_counter() - start_time, 1e-6)
+                            print(
+                                f"[{name}] Progress: {done}/{total_missing} missing ({done / elapsed:.2f} clips/s)",
+                                flush=True,
+                            )
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    if temp_file is not None and temp_file.exists():
+                        temp_file.unlink(missing_ok=True)
+                    work_queue.task_done()
+
+        producer_thread = threading.Thread(target=download_producer, daemon=True)
+        producer_thread.start()
+        with ThreadPoolExecutor(max_workers=num_workers) as infer_pool:
+            infer_futures = [infer_pool.submit(inference_worker) for _ in range(num_workers)]
+            for fut in infer_futures:
+                fut.result()
+        producer_thread.join()
+
+        if errors:
+            raise errors[0]
+
+        if cache_path is not None and progress["since_save"] > 0:
+            _save_embedding_cache(cache_path, cached_embeddings)
+
+    return cached_embeddings
+
+
 def evaluate_backbone(
     name: str,
     frame: pd.DataFrame,
-    extractor: Callable[[str], np.ndarray],
+    extractor: Callable[[str], np.ndarray] | None = None,
+    *,
+    extractor_factory: Callable[[], Callable[[str], np.ndarray]] | None = None,
+    cache_path: Path | None = None,
+    prototype_store_path: Path | None = None,
+    num_workers: int = 1,
+    prefetch_workers: int = 4,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     eval_frame = frame[frame["split"].isin(["train", "test"])].reset_index(drop=True)
-    embedding_rows = []
-    for row in eval_frame.to_dict(orient="records"):
-        embedding_rows.append(
-            {
-                "clip_id": row["clip_id"],
-                "class_slug": row["class_slug"],
-                "split": row["split"],
-                "embedding": extractor(row["audio_path"]),
-            }
-        )
+    records = eval_frame.to_dict(orient="records")
+    cached_embeddings = extract_embeddings_for_records(
+        records,
+        name=name,
+        extractor=extractor,
+        extractor_factory=extractor_factory,
+        cache_path=cache_path,
+        num_workers=num_workers,
+        prefetch_workers=prefetch_workers,
+    )
+
+    embedding_rows = [
+        {
+            "clip_id": str(row["clip_id"]),
+            "class_slug": row["class_slug"],
+            "split": row["split"],
+            "embedding": cached_embeddings[str(row["clip_id"])],
+        }
+        for row in records
+    ]
 
     embedding_df = pd.DataFrame(embedding_rows)
     prototypes = build_prototypes(embedding_df[embedding_df["split"] == "train"])
+    if prototype_store_path is not None:
+        prototype_store_path.parent.mkdir(parents=True, exist_ok=True)
+        ordered_prototypes = {slug: prototypes[slug] for slug in CLASS_ORDER if slug in prototypes}
+        prototype_store_path.write_text(json.dumps(ordered_prototypes, indent=2) + "\n", encoding="utf-8")
 
     predictions = []
     for row in embedding_df[embedding_df["split"] == "test"].to_dict(orient="records"):
@@ -432,7 +686,7 @@ def write_markdown_report(summaries: dict[str, dict[str, Any]], output_path: Pat
         "",
         "## Protocol",
         "",
-        "All 5 backbones were evaluated with prototype classification on the same capped manifest protocol.",
+        f"All {len(model_keys)} backbones were evaluated with prototype classification on the same capped manifest protocol.",
         "",
         f"- Shared caps: train={COMMON_CAPS['train']}, validation={COMMON_CAPS['validation']}, test={COMMON_CAPS['test']}",
         f"- Test support per model: {first_summary['test_support']}",
@@ -500,6 +754,7 @@ def write_markdown_report(summaries: dict[str, dict[str, Any]], output_path: Pat
         "efficientat_mn10": 960,
         "panns_mobilenetv1": 1024,
         "ced_tiny": 192,
+        "embeddinggemma2": EMBEDDING_GEMMA_2_EMBEDDING_DIM,
     }
     for rank, k in enumerate(ranked_keys, start=1):
         m = summaries[k]["aggregate_metrics"]
@@ -524,6 +779,21 @@ def write_markdown_report(summaries: dict[str, dict[str, Any]], output_path: Pat
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _verify_test_clip_alignment(manifest_frame: pd.DataFrame) -> None:
+    ref_path = EVALUATION_DIR / "ced_tiny_same_cap_predictions.csv"
+    if not ref_path.exists():
+        return
+    ref_df = pd.read_csv(ref_path)
+    expected_ids = set(ref_df["clip_id"].astype(str))
+    actual_ids = set(manifest_frame[manifest_frame["split"] == "test"]["clip_id"].astype(str))
+    if expected_ids != actual_ids:
+        raise RuntimeError(
+            f"Test split clip_id mismatch vs {ref_path.name}: "
+            f"expected={len(expected_ids)}, actual={len(actual_ids)}, "
+            f"missing={len(expected_ids - actual_ids)}, extra={len(actual_ids - expected_ids)}"
+        )
+
+
 def main() -> None:
     import argparse
 
@@ -540,53 +810,107 @@ def main() -> None:
         default=Path("G:/My Drive/SoundPulse/data/raw"),
         help="Optional external root directory where raw audio datasets are stored.",
     )
+    parser.add_argument(
+        "--only-models",
+        type=str,
+        default="",
+        help="Comma-separated list of model keys to run; others are loaded from saved *_same_cap_summary.json.",
+    )
     args, _ = parser.parse_known_args()
 
     EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    selected_models = (
+        [item.strip() for item in args.only_models.split(",") if item.strip()]
+        if args.only_models.strip()
+        else list(CANONICAL_MODEL_ORDER)
+    )
+    unknown_keys = set(selected_models) - set(CANONICAL_MODEL_ORDER)
+    if unknown_keys:
+        raise ValueError(f"Unknown model key(s) in --only-models: {sorted(unknown_keys)}")
+
     manifest_frame = load_capped_manifest_frame(args.manifest, audio_dir=args.audio_dir)
+    _verify_test_clip_alignment(manifest_frame)
 
     summaries: dict[str, dict[str, Any]] = {}
+    total_selected = len(selected_models)
+    step_idx = 0
 
-    print("[1/5] Evaluating TinyCNN...", flush=True)
-    tinycnn_model = load_tinycnn_embedding_model()
-    _, summaries["tinycnn"] = evaluate_backbone(
+    def run_or_load(key: str, run_fn: Callable[[], dict[str, Any]]) -> None:
+        nonlocal step_idx
+        if key in selected_models:
+            step_idx += 1
+            print(f"[{step_idx}/{total_selected}] Evaluating {MODEL_DISPLAY_NAMES.get(key, key)}...", flush=True)
+            summaries[key] = run_fn()
+        else:
+            existing_path = EVALUATION_DIR / f"{key}_same_cap_summary.json"
+            if existing_path.exists():
+                summaries[key] = json.loads(existing_path.read_text(encoding="utf-8"))
+
+    run_or_load(
         "tinycnn",
-        manifest_frame,
-        lambda audio_path: extract_tinycnn_embedding(tinycnn_model, audio_path),
+        lambda: evaluate_backbone(
+            "tinycnn",
+            manifest_frame,
+            lambda audio_path, m=load_tinycnn_embedding_model(): extract_tinycnn_embedding(m, audio_path),
+        )[1],
     )
 
-    print("[2/5] Evaluating YAMNet...", flush=True)
-    yamnet_artifact = find_yamnet_artifact()
-    yamnet_model = load_yamnet_model(yamnet_artifact)
-    _, summaries["yamnet"] = evaluate_backbone(
-        "yamnet",
-        manifest_frame,
-        lambda audio_path: extract_yamnet_embedding(yamnet_model, audio_path),
-    )
+    def _run_yamnet() -> dict[str, Any]:
+        yamnet_model = load_yamnet_model(find_yamnet_artifact())
+        return evaluate_backbone(
+            "yamnet",
+            manifest_frame,
+            lambda audio_path: extract_yamnet_embedding(yamnet_model, audio_path),
+        )[1]
 
-    print("[3/5] Evaluating EfficientAT (mn10)...", flush=True)
-    efficientat_model = load_efficientat_mn10_model()
-    _, summaries["efficientat_mn10"] = evaluate_backbone(
-        "efficientat_mn10",
-        manifest_frame,
-        lambda audio_path: extract_efficientat_mn10_embedding(efficientat_model, audio_path),
-    )
+    run_or_load("yamnet", _run_yamnet)
 
-    print("[4/5] Evaluating PANNs MobileNetV1...", flush=True)
-    panns_model = load_panns_mobilenetv1_model()
-    _, summaries["panns_mobilenetv1"] = evaluate_backbone(
-        "panns_mobilenetv1",
-        manifest_frame,
-        lambda audio_path: extract_panns_mobilenetv1_embedding(panns_model, audio_path),
-    )
+    def _run_efficientat() -> dict[str, Any]:
+        efficientat_model = load_efficientat_mn10_model()
+        return evaluate_backbone(
+            "efficientat_mn10",
+            manifest_frame,
+            lambda audio_path: extract_efficientat_mn10_embedding(efficientat_model, audio_path),
+        )[1]
 
-    print("[5/5] Evaluating CED-Tiny...", flush=True)
-    ced_model = load_ced_tiny_model()
-    _, summaries["ced_tiny"] = evaluate_backbone(
-        "ced_tiny",
-        manifest_frame,
-        lambda audio_path: extract_ced_tiny_embedding(ced_model, audio_path),
-    )
+    run_or_load("efficientat_mn10", _run_efficientat)
+
+    def _run_panns() -> dict[str, Any]:
+        panns_model = load_panns_mobilenetv1_model()
+        return evaluate_backbone(
+            "panns_mobilenetv1",
+            manifest_frame,
+            lambda audio_path: extract_panns_mobilenetv1_embedding(panns_model, audio_path),
+        )[1]
+
+    run_or_load("panns_mobilenetv1", _run_panns)
+
+    def _run_ced() -> dict[str, Any]:
+        ced_model = load_ced_tiny_model()
+        return evaluate_backbone(
+            "ced_tiny",
+            manifest_frame,
+            lambda audio_path: extract_ced_tiny_embedding(ced_model, audio_path),
+        )[1]
+
+    run_or_load("ced_tiny", _run_ced)
+
+    def _run_embeddinggemma2() -> dict[str, Any]:
+        def _make_worker() -> Callable[[str], np.ndarray]:
+            model = load_embeddinggemma2_audio_model(num_threads=2)
+            return lambda audio_path: extract_embeddinggemma2_audio_embedding(model, audio_path)
+
+        return evaluate_backbone(
+            "embeddinggemma2",
+            manifest_frame,
+            extractor_factory=_make_worker,
+            cache_path=EMBEDDING_GEMMA_2_LITERT_DIR / "embedding_cache.npz",
+            prototype_store_path=EMBEDDING_GEMMA_2_LITERT_DIR / "prototype_store.json",
+            num_workers=4,
+            prefetch_workers=6,
+        )[1]
+
+    run_or_load("embeddinggemma2", _run_embeddinggemma2)
 
     ranked_keys = sorted(
         summaries.keys(),

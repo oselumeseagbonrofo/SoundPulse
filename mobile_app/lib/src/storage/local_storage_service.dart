@@ -148,6 +148,10 @@ class LocalStorageService {
   }
 
   Future<String> readBackbone() async {
+    final dynamic raw = _settingsBox()?.get(_backboneKey);
+    if (raw is String && AppConfig.supportedBackbones.contains(raw)) {
+      return raw;
+    }
     return AppConfig.activeBackbone;
   }
 
